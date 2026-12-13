@@ -35,7 +35,7 @@ public class BeatCraftClient implements ClientModInitializer {
         ));
 
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) ->
-                ClientPlayNetworking.send(new ClientHelloPayload("0.18.0"))
+                ClientPlayNetworking.send(new ClientHelloPayload("0.19.0"))
         );
 
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) ->
@@ -73,7 +73,14 @@ public class BeatCraftClient implements ClientModInitializer {
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
             YouTubeAudioEngine.tickClient();
             while (openMenuKey.consumeClick()) {
-                client.gui.setScreen(new BeatCraftScreen(PlayMode.PERSONAL));
+                SyncStatePayload mainSync = YouTubeAudioEngine.getMainSync();
+                PlayMode initial = PlayMode.PERSONAL;
+                if (mainSync != null) {
+                    int idx = Math.clamp(mainSync.modeOrdinal(), 0, PlayMode.values().length - 1);
+                    PlayMode m = PlayMode.values()[idx];
+                    if (m != PlayMode.SPEAKER) initial = m;
+                }
+                client.gui.setScreen(new BeatCraftScreen(initial));
             }
         });
 

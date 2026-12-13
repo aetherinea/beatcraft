@@ -23,6 +23,7 @@ public class BeatCraftScreen extends Screen {
     private EditBox searchBox;
     private Button muteButton;
     private Button globalButton;
+    private Button searchButton, playPauseButton, skipButton, loopButton, clearButton;
     private float tabSliderX = 0f;
     private boolean draggingVolume = false;
     private long lastFrameMs = Util.getMillis();
@@ -39,6 +40,7 @@ public class BeatCraftScreen extends Screen {
     protected void init() {
         panelX = (this.width - panelW) / 2;
         panelY = (this.height - panelH) / 2;
+        YouTubeAudioEngine.setSearchResults(List.of());
         tabSliderX = panelX + 14 + selectedMode.ordinal() * 82f;
 
         // 3 Tabs: Personal, Global, Jam (NO Speaker tab here!)
@@ -62,17 +64,17 @@ public class BeatCraftScreen extends Screen {
         searchBox.setHint(Component.literal("Search YouTube or paste URL..."));
         addRenderableWidget(searchBox);
 
-        addRenderableWidget(Button.builder(Component.literal("Search"), b -> sendSearch())
+        searchButton = addRenderableWidget(Button.builder(Component.literal("Search"), b -> sendSearch())
                 .bounds(panelX + panelW - 72, panelY + 41, 58, 20).build());
 
         int ctrlY = panelY + panelH - 30;
-        addRenderableWidget(Button.builder(Component.literal("Play/Pause"), b -> sendControl(ControlAction.PLAY_PAUSE, selectedMode, -1))
+        playPauseButton = addRenderableWidget(Button.builder(Component.literal("Play/Pause"), b -> sendControl(ControlAction.PLAY_PAUSE, selectedMode, -1))
                 .bounds(panelX + 14, ctrlY, 62, 20).build());
-        addRenderableWidget(Button.builder(Component.literal("Skip"), b -> sendControl(ControlAction.SKIP, selectedMode, -1))
+        skipButton = addRenderableWidget(Button.builder(Component.literal("Skip"), b -> sendControl(ControlAction.SKIP, selectedMode, -1))
                 .bounds(panelX + 79, ctrlY, 36, 20).build());
-        addRenderableWidget(Button.builder(Component.literal("Loop"), b -> sendControl(ControlAction.LOOP, selectedMode, -1))
+        loopButton = addRenderableWidget(Button.builder(Component.literal("Loop"), b -> sendControl(ControlAction.LOOP, selectedMode, -1))
                 .bounds(panelX + 118, ctrlY, 36, 20).build());
-        addRenderableWidget(Button.builder(Component.literal("Clear"), b -> sendControl(ControlAction.CLEAR, selectedMode, -1))
+        clearButton = addRenderableWidget(Button.builder(Component.literal("Clear"), b -> sendControl(ControlAction.CLEAR, selectedMode, -1))
                 .bounds(panelX + 157, ctrlY, 38, 20).build());
         muteButton = addRenderableWidget(Button.builder(Component.literal(YouTubeAudioEngine.isMuted(selectedMode, BlockPos.ZERO) ? "Unmute" : "Mute"), b -> {
             YouTubeAudioEngine.toggleMute(selectedMode, BlockPos.ZERO);
@@ -131,8 +133,14 @@ public class BeatCraftScreen extends Screen {
 
         List<TrackInfo> results = YouTubeAudioEngine.getLastSearchResults();
         SyncStatePayload tabSync = YouTubeAudioEngine.getViewSync(selectedMode);
-        SyncStatePayload activeSync = YouTubeAudioEngine.getLatestSync();
+        SyncStatePayload activeSync = YouTubeAudioEngine.getMainSync();
         JamStatePayload jam = YouTubeAudioEngine.getLatestJamState();
+        boolean controlsEnabled = !(selectedMode == PlayMode.JAM && (jam == null || !jam.inSession()));
+        if (searchButton != null) searchButton.active = controlsEnabled;
+        if (playPauseButton != null) playPauseButton.active = controlsEnabled;
+        if (skipButton != null) skipButton.active = controlsEnabled;
+        if (loopButton != null) loopButton.active = controlsEnabled;
+        if (clearButton != null) clearButton.active = controlsEnabled;
 
         int listY = panelY + 68;
         if (!results.isEmpty() && !(selectedMode == PlayMode.JAM && (jam == null || !jam.inSession()))) {
@@ -159,13 +167,18 @@ public class BeatCraftScreen extends Screen {
         // Now Playing bar (always shows currently playing audio across modes)
         int npY = panelY + panelH - 56;
         gfx.fill(panelX + 14, npY, panelX + panelW - 14, npY + 20, 0xFF1B2033);
+        PlayMode activeMode = activeSync != null
+                ? PlayMode.values()[Math.clamp(activeSync.modeOrdinal(), 0, PlayMode.values().length - 1)]
+                : PlayMode.PERSONAL;
+        boolean mainMuted = activeSync != null && activeSync.hasTrack() && YouTubeAudioEngine.isMuted(activeMode, BlockPos.ZERO);
         String status = YouTubeAudioEngine.getStatusText();
+        String muteTag = mainMuted ? "[MUTED] " : "";
         String nowTitle = (activeSync != null && activeSync.hasTrack())
-                ? fitWidth((status.isEmpty() ? "" : "[" + status + "] ") + activeSync.currentTrack().title(), panelW - 88)
+                ? fitWidth(muteTag + (status.isEmpty() ? "" : "[" + status + "] ") + activeSync.currentTrack().title(), panelW - 88)
                 : "Nothing playing";
         gfx.text(this.font, nowTitle, panelX + 38, npY + 6, 0xFFFFFFFF);
 
-        boolean playing = activeSync != null && activeSync.hasTrack() && !activeSync.paused();
+        boolean playing = activeSync != null && activeSync.hasTrack() && !activeSync.paused() && !mainMuted;
         for (int b = 0; b < 5; b++) {
             int bh = playing ? 3 + (int) ((Math.sin(eqPhase + b * 1.1) + 1.0) * 5.0) : 2;
             int bx = panelX + 18 + b * 3;
@@ -294,6 +307,7 @@ public class BeatCraftScreen extends Screen {
                 } else {
                     if (mouseX >= panelX + panelW - 76 && mouseX <= panelX + panelW - 14 && mouseY >= listY && mouseY <= listY + 15) {
                         ClientPlayNetworking.send(new JamActionPayload(JamAction.LEAVE.ordinal(), ZERO_UUID, ""));
+                        YouTubeAudioEngine.clearJamViewSync();
                         return true;
                     }
                     int nextY = listY + 18;
@@ -350,7 +364,7 @@ public class BeatCraftScreen extends Screen {
     public boolean mouseDragged(MouseButtonEvent event, double dx, double dy) {
         if (draggingVolume && event.button() == InputConstants.MOUSE_BUTTON_LEFT) {
             int volX = panelX + 248;
-            YouTubeAudioEngine.setVolume((float) (event.x() - volX) / 98f);
+            YouTubeAudioEngine.setVolume((float) (event.x() - volX) / 96f);
             return true;
         }
         return super.mouseDragged(event, dx, dy);

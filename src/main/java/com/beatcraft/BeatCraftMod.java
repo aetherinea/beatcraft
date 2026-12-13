@@ -14,6 +14,7 @@ import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
 import net.minecraft.commands.Commands;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.component.DataComponents;
+import net.minecraft.network.chat.Component;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
@@ -27,9 +28,10 @@ public class BeatCraftMod implements ModInitializer {
     public void onInitialize() {
         ServerConfig.load();
         BeatCraftPayloads.registerAll();
-        ServerQueueManager.init();
         ServerQueueManager.registerNetworking();
         ModCheckHandler.register();
+
+        ServerLifecycleEvents.SERVER_STARTING.register(ServerQueueManager::init);
 
         // Right-click any Jukebox to open the dedicated Jukebox Speaker menu
         // (If holding a vanilla music disc without sneaking, let vanilla Jukebox handle it)
@@ -39,6 +41,10 @@ public class BeatCraftMod implements ModInitializer {
                 if (world.getBlockState(pos).is(Blocks.JUKEBOX) && player instanceof ServerPlayer sp) {
                     ItemStack held = player.getItemInHand(hand);
                     if (held.has(DataComponents.JUKEBOX_PLAYABLE) && !player.isShiftKeyDown()) {
+                        return InteractionResult.PASS;
+                    }
+                    if (!ModCheckHandler.isModded(sp.getUUID())) {
+                        sp.sendSystemMessage(Component.literal("[BeatCraft] Install the BeatCraft mod to use Jukebox Speakers."));
                         return InteractionResult.PASS;
                     }
                     ServerQueueManager.syncSpeakerToPlayer(sp, pos);
@@ -61,6 +67,10 @@ public class BeatCraftMod implements ModInitializer {
                 dispatcher.register(Commands.literal("music")
                         .executes(ctx -> {
                             var player = ctx.getSource().getPlayerOrException();
+                            if (!ModCheckHandler.isModded(player.getUUID())) {
+                                player.sendSystemMessage(Component.literal("[BeatCraft] Install the BeatCraft mod to open the music menu."));
+                                return 0;
+                            }
                             ServerPlayNetworking.send(player, new BeatCraftPayloads.OpenMenuPayload(
                                     BeatCraftPayloads.PlayMode.PERSONAL.ordinal(), BlockPos.ZERO));
                             return 1;

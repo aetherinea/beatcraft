@@ -127,13 +127,15 @@ public class SpeakerScreen extends Screen {
 
         int npY = panelY + panelH - 56;
         gfx.fill(panelX + 14, npY, panelX + panelW - 14, npY + 20, 0xFF211C2E);
+        boolean speakerMuted = sync != null && sync.hasTrack() && YouTubeAudioEngine.isMuted(PlayMode.SPEAKER, speakerPos);
         String status = YouTubeAudioEngine.getSpeakerStatusText(speakerPos);
+        String muteTag = speakerMuted ? "[MUTED] " : "";
         String nowTitle = (sync != null && sync.hasTrack())
-                ? fitWidth((status.isEmpty() ? "" : "[" + status + "] ") + sync.currentTrack().title(), panelW - 88)
+                ? fitWidth(muteTag + (status.isEmpty() ? "" : "[" + status + "] ") + sync.currentTrack().title(), panelW - 88)
                 : "Speaker idle";
         gfx.text(this.font, nowTitle, panelX + 38, npY + 6, 0xFFFFFFFF);
 
-        boolean playing = sync != null && sync.hasTrack() && !sync.paused();
+        boolean playing = sync != null && sync.hasTrack() && !sync.paused() && !speakerMuted;
         for (int b = 0; b < 5; b++) {
             int bh = playing ? 3 + (int) ((Math.sin(eqPhase + b * 1.1) + 1.0) * 5.0) : 2;
             int bx = panelX + 18 + b * 3;

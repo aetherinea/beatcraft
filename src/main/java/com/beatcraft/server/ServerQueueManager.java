@@ -15,7 +15,6 @@ import dev.lavalink.youtube.YoutubeAudioSourceManager;
 import dev.lavalink.youtube.YoutubeSourceOptions;
 import dev.lavalink.youtube.clients.*;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
-import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.network.chat.Component;
@@ -27,6 +26,7 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.permissions.Permissions;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.storage.LevelResource;
 import net.minecraft.world.phys.Vec3;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -41,7 +41,7 @@ import java.util.concurrent.*;
 public final class ServerQueueManager {
     private static final Logger LOGGER = LoggerFactory.getLogger("BeatCraft");
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
-    private static final Path STATE_PATH = FabricLoader.getInstance().getConfigDir().resolve("beatcraft-state.json");
+    private static Path statePath = null;
 
     private static final double MAX_SPEAKER_INTERACT_DIST_SQ = 64.0;
     private static final long SEARCH_COOLDOWN_MS = 1000L;
@@ -131,8 +131,11 @@ public final class ServerQueueManager {
 
     private ServerQueueManager() {}
 
-    public static void init() {
-        resolverPool = new ThreadPoolExecutor(
+    public static void init(MinecraftServer server) {
+        statePath = server.getWorldPath(LevelResource.ROOT).resolve("beatcraft-state.json");
+        tickCounter = 0;
+        if (resolverPool == null || resolverPool.isShutdown()) {
+            resolverPool = new ThreadPoolExecutor(
                 2, 2, 0L, TimeUnit.MILLISECONDS,
                 new ArrayBlockingQueue<>(32),
                 r -> {
@@ -142,6 +145,10 @@ public final class ServerQueueManager {
                 },
                 new ThreadPoolExecutor.AbortPolicy()
         );
+        }
+        if (playerManager != null) {
+            playerManager.shutdown();
+        }
         playerManager = new DefaultAudioPlayerManager();
         YoutubeSourceOptions ytOptions = new YoutubeSourceOptions()
                 .setAllowSearch(true)
@@ -155,9 +162,22 @@ public final class ServerQueueManager {
     }
 
     public static void shutdown() {
+        for (QueueRoom personal : PERSONAL_ROOMS.values()) {
+            if (personal.current != null && !personal.paused) {
+                personal.pausedPositionMs = personal.currentPositionMs();
+                personal.paused = true;
+                personal.disconnectPaused = true;
+            }
+        }
         saveState();
-        if (resolverPool != null) resolverPool.shutdownNow();
-        if (playerManager != null) playerManager.shutdown();
+        if (resolverPool != null) {
+            resolverPool.shutdownNow();
+            resolverPool = null;
+        }
+        if (playerManager != null) {
+            playerManager.shutdown();
+            playerManager = null;
+        }
         PERSONAL_ROOMS.clear();
         SPEAKER_ROOMS.clear();
         JAM_SESSIONS.clear();
@@ -168,6 +188,13 @@ public final class ServerQueueManager {
         LAST_CONTROL_MS.clear();
         GLOBAL_ROOM.current = null;
         GLOBAL_ROOM.queue.clear();
+        GLOBAL_ROOM.paused = false;
+        GLOBAL_ROOM.looping = false;
+        GLOBAL_ROOM.chunkPaused = false;
+        GLOBAL_ROOM.disconnectPaused = false;
+        GLOBAL_ROOM.startedEpochMs = 0L;
+        GLOBAL_ROOM.pausedPositionMs = 0L;
+        statePath = null;
     }
 
     private static SavedRoom toSavedRoom(QueueRoom room) {
@@ -219,8 +246,15 @@ public final class ServerQueueManager {
                     state.speakerRooms.add(ss);
                 }
             }
-            Files.createDirectories(STATE_PATH.getParent());
-            Files.writeString(STATE_PATH, GSON.toJson(state));
+            if (statePath == null) return;
+            Files.createDirectories(statePath.getParent());
+            Path tmp = statePath.resolveSibling("beatcraft-state.json.tmp");
+            Files.writeString(tmp, GSON.toJson(state));
+            try {
+                Files.move(tmp, statePath, java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+            } catch (IOException atomicEx) {
+                Files.move(tmp, statePath, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            }
         } catch (IOException e) {
             LOGGER.error("Failed to save beatcraft-state.json", e);
         }
@@ -229,9 +263,9 @@ public final class ServerQueueManager {
     private static void loadState() {
         PERSONAL_ROOMS.clear();
         SPEAKER_ROOMS.clear();
-        if (!Files.exists(STATE_PATH)) return;
+        if (statePath == null || !Files.exists(statePath)) return;
         try {
-            String json = Files.readString(STATE_PATH);
+            String json = Files.readString(statePath);
             SavedState state = GSON.fromJson(json, SavedState.class);
             if (state == null) return;
             if (state.personalRooms != null) {
@@ -272,16 +306,19 @@ public final class ServerQueueManager {
                 personal.disconnectPaused = false;
                 saveState();
             }
-            PLAYER_ACTIVE_CHANNEL.put(pid, PlayMode.PERSONAL);
-            sendSync(player, buildPayload(PlayMode.PERSONAL, BlockPos.ZERO, true, personal), false);
+            PLAYER_ACTIVE_CHANNEL.putIfAbsent(pid, PlayMode.PERSONAL);
+            boolean listenPersonal = PLAYER_ACTIVE_CHANNEL.get(pid) == PlayMode.PERSONAL;
+            sendSync(player, buildPayload(PlayMode.PERSONAL, BlockPos.ZERO, listenPersonal, personal), GLOBAL_SUBSCRIBERS.contains(pid));
         }
 
-        double maxDistSq = Math.pow(ServerConfig.get().speakerRangeBlocks + 8, 2);
+        double maxDistSq = Math.pow(ServerConfig.get().speakerRangeBlocks + 2, 2);
         ResourceKey<Level> playerDim = player.level().dimension();
+        ServerLevel playerLevel = server.getLevel(playerDim);
         for (var entry : SPEAKER_ROOMS.entrySet()) {
             SpeakerKey key = entry.getKey();
             QueueRoom sRoom = entry.getValue();
-            if (sRoom.current != null && !sRoom.paused && playerDim.equals(key.dimension())) {
+            if (sRoom.current != null && !sRoom.paused && playerDim.equals(key.dimension())
+                    && playerLevel != null && playerLevel.isLoaded(key.pos())) {
                 BlockPos pos = key.pos();
                 if (player.distanceToSqr(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5) <= maxDistSq) {
                     sendSync(player, buildPayload(PlayMode.SPEAKER, pos, true, sRoom), GLOBAL_SUBSCRIBERS.contains(pid));
@@ -330,7 +367,9 @@ public final class ServerQueueManager {
             }
         }
         for (JamSession s : JAM_SESSIONS.values()) {
-            s.pendingRequests.remove(playerId);
+            if (s.pendingRequests.remove(playerId)) {
+                jamChanged = true;
+            }
         }
         if (jamChanged) {
             broadcastJamList(server);
@@ -369,9 +408,11 @@ public final class ServerQueueManager {
                     if (mode == PlayMode.JAM && !PLAYER_JAM.containsKey(player.getUUID())) return;
 
                     long now = System.currentTimeMillis();
-                    Long prev = LAST_SEARCH_MS.get(player.getUUID());
-                    if (prev != null && now - prev < SEARCH_COOLDOWN_MS) return;
-                    LAST_SEARCH_MS.put(player.getUUID(), now);
+                    if (!payload.enqueue()) {
+                        Long prev = LAST_SEARCH_MS.get(player.getUUID());
+                        if (prev != null && now - prev < SEARCH_COOLDOWN_MS) return;
+                        LAST_SEARCH_MS.put(player.getUUID(), now);
+                    }
 
                     String raw = payload.query().trim();
                     if (raw.isEmpty() || raw.length() > 256) return;
@@ -393,6 +434,7 @@ public final class ServerQueueManager {
                                 context.server().execute(() -> {
                                     if (player.hasDisconnected()) return;
                                     if (payload.enqueue()) {
+                                        if (mode == PlayMode.SPEAKER && !player.level().dimension().equals(dim)) return;
                                         enqueue(player, mode, dim, speakerPos, info, payload.playNow(), context.server());
                                     } else {
                                         ServerPlayNetworking.send(player, new SearchResultsPayload(List.of(info)));
@@ -406,6 +448,7 @@ public final class ServerQueueManager {
                                 context.server().execute(() -> {
                                     if (player.hasDisconnected()) return;
                                     if (payload.enqueue() && !list.isEmpty()) {
+                                        if (mode == PlayMode.SPEAKER && !player.level().dimension().equals(dim)) return;
                                         enqueue(player, mode, dim, speakerPos, list.get(0), payload.playNow(), context.server());
                                     } else {
                                         ServerPlayNetworking.send(player, new SearchResultsPayload(list));
@@ -634,8 +677,18 @@ public final class ServerQueueManager {
         return player.distanceToSqr(Vec3.atCenterOf(pos)) <= MAX_SPEAKER_INTERACT_DIST_SQ;
     }
 
+    private static String safeTrunc(String val, int max) {
+        if (val == null) return "";
+        return val.length() <= max ? val : val.substring(0, max);
+    }
+
     private static TrackInfo toInfo(AudioTrack t) {
-        return new TrackInfo(t.getIdentifier(), t.getInfo().title, t.getInfo().author, Math.max(1L, t.getDuration()));
+        return new TrackInfo(
+                safeTrunc(t.getIdentifier(), 64),
+                safeTrunc(t.getInfo().title, 256),
+                safeTrunc(t.getInfo().author, 128),
+                Math.max(1L, t.getDuration())
+        );
     }
 
     private static QueueRoom getRoom(UUID playerId, PlayMode mode, ResourceKey<Level> dim, BlockPos speakerPos) {
@@ -658,6 +711,7 @@ public final class ServerQueueManager {
         QueueRoom room = getRoom(player.getUUID(), mode, dim, speakerPos);
         if (room == null) return;
 
+        boolean startedPlayback = false;
         if (playNow || room.current == null) {
             room.current = track;
             room.startedEpochMs = System.currentTimeMillis();
@@ -665,29 +719,39 @@ public final class ServerQueueManager {
             room.chunkPaused = false;
             room.disconnectPaused = false;
             room.pausedPositionMs = 0L;
+            startedPlayback = true;
         } else if (room.queue.size() < ServerConfig.get().maxQueueSize) {
             room.queue.add(track);
         }
 
         if (mode == PlayMode.PERSONAL) {
-            PLAYER_ACTIVE_CHANNEL.put(player.getUUID(), PlayMode.PERSONAL);
-            GLOBAL_SUBSCRIBERS.remove(player.getUUID());
+            if (startedPlayback) {
+                PLAYER_ACTIVE_CHANNEL.put(player.getUUID(), PlayMode.PERSONAL);
+                GLOBAL_SUBSCRIBERS.remove(player.getUUID());
+            }
             saveState();
         } else if (mode == PlayMode.GLOBAL) {
-            PLAYER_ACTIVE_CHANNEL.put(player.getUUID(), PlayMode.GLOBAL);
-            GLOBAL_SUBSCRIBERS.add(player.getUUID());
+            if (startedPlayback) {
+                PLAYER_ACTIVE_CHANNEL.put(player.getUUID(), PlayMode.GLOBAL);
+                GLOBAL_SUBSCRIBERS.add(player.getUUID());
+            }
         } else if (mode == PlayMode.JAM) {
-            PLAYER_ACTIVE_CHANNEL.put(player.getUUID(), PlayMode.JAM);
-            GLOBAL_SUBSCRIBERS.remove(player.getUUID());
+            if (startedPlayback) {
+                PLAYER_ACTIVE_CHANNEL.put(player.getUUID(), PlayMode.JAM);
+                GLOBAL_SUBSCRIBERS.remove(player.getUUID());
+            }
         } else if (mode == PlayMode.SPEAKER) {
             saveState();
         }
 
-        broadcastRoom(player, mode, dim, speakerPos, room, true, server);
+        boolean forPlayback = (mode == PlayMode.SPEAKER) || startedPlayback
+                || PLAYER_ACTIVE_CHANNEL.getOrDefault(player.getUUID(), PlayMode.PERSONAL) == mode;
+        broadcastRoom(player, mode, dim, speakerPos, room, forPlayback, server);
     }
 
     private static void handleControl(ServerPlayer player, PlayMode mode, ResourceKey<Level> dim, BlockPos speakerPos, ControlAction action, int idx, MinecraftServer server) {
         if (action == ControlAction.REQUEST_SYNC) {
+            if (mode == PlayMode.SPEAKER && !isValidSpeakerInteraction(player, speakerPos)) return;
             QueueRoom room = (mode == PlayMode.SPEAKER)
                     ? SPEAKER_ROOMS.getOrDefault(new SpeakerKey(dim, speakerPos), EMPTY_ROOM)
                     : getRoom(player.getUUID(), mode, dim, speakerPos);
@@ -746,9 +810,16 @@ public final class ServerQueueManager {
             }
             case LEAVE_GLOBAL -> {
                 GLOBAL_SUBSCRIBERS.remove(player.getUUID());
-                PLAYER_ACTIVE_CHANNEL.put(player.getUUID(), PlayMode.PERSONAL);
-                QueueRoom pRoom = PERSONAL_ROOMS.computeIfAbsent(player.getUUID(), k -> new QueueRoom());
-                sendSync(player, buildPayload(PlayMode.PERSONAL, BlockPos.ZERO, true, pRoom), false);
+                UUID sid = PLAYER_JAM.get(player.getUUID());
+                JamSession js = sid != null ? JAM_SESSIONS.get(sid) : null;
+                if (js != null) {
+                    PLAYER_ACTIVE_CHANNEL.put(player.getUUID(), PlayMode.JAM);
+                    sendSync(player, buildPayload(PlayMode.JAM, BlockPos.ZERO, true, js.room), false);
+                } else {
+                    PLAYER_ACTIVE_CHANNEL.put(player.getUUID(), PlayMode.PERSONAL);
+                    QueueRoom pRoom = PERSONAL_ROOMS.computeIfAbsent(player.getUUID(), k -> new QueueRoom());
+                    sendSync(player, buildPayload(PlayMode.PERSONAL, BlockPos.ZERO, true, pRoom), false);
+                }
                 return;
             }
         }
@@ -788,7 +859,7 @@ public final class ServerQueueManager {
         checkAdvance(GLOBAL_ROOM, PlayMode.GLOBAL, Level.OVERWORLD, BlockPos.ZERO, null, server);
         for (var entry : PERSONAL_ROOMS.entrySet()) {
             ServerPlayer p = server.getPlayerList().getPlayer(entry.getKey());
-            if (p != null) {
+            if (p != null && PLAYER_ACTIVE_CHANNEL.getOrDefault(entry.getKey(), PlayMode.PERSONAL) == PlayMode.PERSONAL) {
                 if (checkAdvance(entry.getValue(), PlayMode.PERSONAL, p.level().dimension(), BlockPos.ZERO, p, server)) {
                     stateDirty = true;
                 }
@@ -812,6 +883,7 @@ public final class ServerQueueManager {
                     room.paused = true;
                     room.chunkPaused = true;
                     stateDirty = true;
+                    broadcastRoom(null, PlayMode.SPEAKER, key.dimension(), key.pos(), room, true, server);
                 }
                 continue;
             }
@@ -903,12 +975,14 @@ public final class ServerQueueManager {
                 for (UUID memberId : session.members) {
                     ServerPlayer mp = server.getPlayerList().getPlayer(memberId);
                     if (mp != null && ModCheckHandler.isModded(memberId)) {
-                        sendSync(mp, withPlayback(base, true), false);
+                        boolean jamActive = PLAYER_ACTIVE_CHANNEL.getOrDefault(memberId, PlayMode.PERSONAL) == PlayMode.JAM;
+                        sendSync(mp, withPlayback(base, jamActive && forPlayback), GLOBAL_SUBSCRIBERS.contains(memberId));
                     }
                 }
             }
         } else if (mode == PlayMode.SPEAKER) {
-            double maxDistSq = Math.pow(ServerConfig.get().speakerRangeBlocks + 8, 2);
+            int extra = (room.current != null) ? 2 : 10;
+            double maxDistSq = Math.pow(ServerConfig.get().speakerRangeBlocks + extra, 2);
             for (ServerPlayer p : server.getPlayerList().getPlayers()) {
                 if (ModCheckHandler.isModded(p.getUUID())
                         && p.level().dimension().equals(dim)

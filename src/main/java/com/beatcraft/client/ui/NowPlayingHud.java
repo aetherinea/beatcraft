@@ -1,6 +1,7 @@
 package com.beatcraft.client.ui;
 
 import com.beatcraft.client.audio.YouTubeAudioEngine;
+import com.beatcraft.network.BeatCraftPayloads.PlayMode;
 import com.beatcraft.network.BeatCraftPayloads.SyncStatePayload;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
@@ -14,7 +15,7 @@ public final class NowPlayingHud {
         if (sync == null || !sync.hasTrack() || sync.paused()) return;
 
         Minecraft mc = Minecraft.getInstance();
-        if (mc.gui.screen() instanceof BeatCraftScreen) return;
+        if (mc.gui.screen() instanceof BeatCraftScreen || mc.gui.screen() instanceof SpeakerScreen) return;
 
         float eqPhase = (Util.getMillis() % 6283L) * 0.006f;
         int x = 10, y = 10, w = 168, h = 24;
@@ -27,7 +28,16 @@ public final class NowPlayingHud {
         }
 
         int activeCount = YouTubeAudioEngine.getActiveChannelCount();
-        String title = sync.currentTrack().title() + (activeCount > 1 ? " (+" + (activeCount - 1) + ")" : "");
+        PlayMode mode = PlayMode.values()[Math.clamp(sync.modeOrdinal(), 0, PlayMode.values().length - 1)];
+        String tag = (activeCount > 1 || mode == PlayMode.SPEAKER)
+                ? switch (mode) {
+                    case PERSONAL -> "[P] ";
+                    case GLOBAL -> "[G] ";
+                    case JAM -> "[J] ";
+                    case SPEAKER -> "[S] ";
+                }
+                : "";
+        String title = tag + sync.currentTrack().title() + (activeCount > 1 ? " (+" + (activeCount - 1) + ")" : "");
         int maxPx = w - 28;
         if (mc.font.width(title) > maxPx) {
             title = mc.font.plainSubstrByWidth(title, maxPx - mc.font.width("...")) + "...";
