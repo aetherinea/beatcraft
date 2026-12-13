@@ -94,6 +94,7 @@ public final class YouTubeAudioEngine {
         int alSource = 0;
         int[] alBuffers = null;
         int nextInitialBuffer = 0;
+        ByteBuffer directScratch = null;
         SourceDataLine line = null;
 
         final Object audioLock = new Object();
@@ -252,7 +253,7 @@ public final class YouTubeAudioEngine {
 
         private void writeOpenAl(byte[] pcm, int sampleRate, int channels, long gen) throws InterruptedException {
             synchronized (audioLock) {
-                if (!running || (!isSpeaker && gen != playGeneration && nativeDecodersAvailable == false)) return;
+                if (!running || (!nativeDecodersAvailable && gen != playGeneration)) return;
                 if (!initOpenAl()) {
                     openAlSupported = false;
                     return;
@@ -287,8 +288,12 @@ public final class YouTubeAudioEngine {
         }
 
         private void fillAndQueue(int buf, byte[] pcm, int sampleRate, int channels) {
-            ByteBuffer direct = ByteBuffer.allocateDirect(pcm.length).order(ByteOrder.nativeOrder());
-            direct.put(pcm).flip();
+            if (directScratch == null || directScratch.capacity() < pcm.length) {
+                directScratch = ByteBuffer.allocateDirect(Math.max(pcm.length, 8192)).order(ByteOrder.nativeOrder());
+            }
+            directScratch.clear();
+            directScratch.put(pcm).flip();
+            ByteBuffer direct = directScratch;
             int format = (channels == 1) ? AL10.AL_FORMAT_MONO16 : AL10.AL_FORMAT_STEREO16;
             AL10.alBufferData(buf, format, direct, sampleRate);
             AL10.alSourceQueueBuffers(alSource, buf);
@@ -420,11 +425,12 @@ public final class YouTubeAudioEngine {
 
     public static String getStatusText() {
         AudioChannel main = CHANNELS.get(MAIN_CHANNEL_KEY);
-        if (main != null && !main.statusText.isEmpty()) return main.statusText;
-        for (AudioChannel ch : CHANNELS.values()) {
-            if (!ch.statusText.isEmpty()) return ch.statusText;
-        }
-        return "";
+        return (main != null) ? main.statusText : "";
+    }
+
+    public static String getSpeakerStatusText(BlockPos pos) {
+        AudioChannel sp = CHANNELS.get(muteKey(PlayMode.SPEAKER, pos));
+        return (sp != null) ? sp.statusText : "";
     }
 
     public static SyncStatePayload getLatestSync() { return latestSync; }
@@ -505,7 +511,7 @@ public final class YouTubeAudioEngine {
             ch.spatialGain = 1.0f;
         }
 
-        long elapsed = Math.max(0L, System.currentTimeMillis() - sync.serverEpochMs());
+        long elapsed = Math.clamp(System.currentTimeMillis() - sync.serverEpochMs(), 0L, 5000L);
         long targetPos = sync.paused() ? sync.positionMs() : sync.positionMs() + elapsed;
 
         if (!nativeDecodersAvailable) {
@@ -520,9 +526,8 @@ public final class YouTubeAudioEngine {
             }
 
             boolean trackChanged = !sync.currentTrack().videoId().equals(ch.activeVideoId);
-            boolean loopedRestart = ch.pureJavaFinished && !sync.paused() && targetPos < 5000L;
-            boolean needsSeek = !sync.paused() && Math.abs(ch.estimatedPureJavaPosMs() - targetPos) > 3000L;
-            if (trackChanged || loopedRestart || needsSeek) {
+            boolean loopedRestart = ch.pureJavaFinished && !sync.paused() && sync.positionMs() < 5000L;
+            if (trackChanged || loopedRestart) {
                 startPureJavaTrack(ch, sync.currentTrack().videoId(), targetPos);
             }
             return;
@@ -603,7 +608,6 @@ public final class YouTubeAudioEngine {
             if (candidates.isEmpty()) {
                 if (gen == ch.playGeneration) {
                     ch.statusText = "Stream unavailable";
-                    ch.activeVideoId = "";
                 }
                 return;
             }
@@ -621,7 +625,6 @@ public final class YouTubeAudioEngine {
             if (!downloaded || !running || gen != ch.playGeneration) {
                 if (gen == ch.playGeneration && running) {
                     ch.statusText = "Stream download failed";
-                    ch.activeVideoId = "";
                 }
                 return;
             }

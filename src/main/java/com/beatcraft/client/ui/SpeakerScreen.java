@@ -127,7 +127,7 @@ public class SpeakerScreen extends Screen {
 
         int npY = panelY + panelH - 56;
         gfx.fill(panelX + 14, npY, panelX + panelW - 14, npY + 20, 0xFF211C2E);
-        String status = YouTubeAudioEngine.getStatusText();
+        String status = YouTubeAudioEngine.getSpeakerStatusText(speakerPos);
         String nowTitle = (sync != null && sync.hasTrack())
                 ? fitWidth((status.isEmpty() ? "" : "[" + status + "] ") + sync.currentTrack().title(), panelW - 88)
                 : "Speaker idle";
