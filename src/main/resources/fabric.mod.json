@@ -3,7 +3,7 @@
   "id": "beatcraft",
   "version": "${version}",
   "name": "BeatCraft",
-  "description": "Lightweight animated YouTube music player for Fabric 26.3 with Personal, Global, and 3D Speaker modes.",
+  "description": "Lightweight animated YouTube music player for Fabric 26.3 with Personal, Global, and 3D Jukebox Speaker modes.",
   "authors": ["BeatCraft"],
   "license": "MIT",
   "environment": "*",

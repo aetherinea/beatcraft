@@ -124,7 +124,10 @@ public class BeatCraftScreen extends Screen {
 
         int npY = panelY + panelH - 58;
         gfx.fill(panelX + 14, npY, panelX + panelW - 14, npY + 20, 0xFF1B2033);
-        String nowTitle = (sync != null && sync.hasTrack()) ? fitWidth(sync.currentTrack().title(), panelW - 72) : "Nothing playing";
+        String status = YouTubeAudioEngine.getStatusText();
+        String nowTitle = (sync != null && sync.hasTrack())
+                ? fitWidth((status.isEmpty() ? "" : "[" + status + "] ") + sync.currentTrack().title(), panelW - 72)
+                : "Nothing playing";
         gfx.text(this.font, nowTitle, panelX + 38, npY + 6, 0xFFFFFFFF);
 
         boolean playing = sync != null && sync.hasTrack() && !sync.paused();

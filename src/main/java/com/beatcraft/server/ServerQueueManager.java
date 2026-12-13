@@ -1,6 +1,5 @@
 package com.beatcraft.server;
 
-import com.beatcraft.BeatCraftMod;
 import com.beatcraft.config.ServerConfig;
 import com.beatcraft.network.BeatCraftPayloads;
 import com.beatcraft.network.BeatCraftPayloads.ControlAction;
@@ -23,6 +22,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.permissions.Permissions;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.phys.Vec3;
 
 import java.net.URI;
@@ -224,7 +224,7 @@ public final class ServerQueueManager {
     private static boolean isValidSpeakerInteraction(ServerPlayer player, BlockPos pos) {
         Level level = player.level();
         if (!level.isLoaded(pos)) return false;
-        if (!level.getBlockState(pos).is(BeatCraftMod.SPEAKER_BLOCK)) return false;
+        if (!level.getBlockState(pos).is(Blocks.JUKEBOX)) return false;
         return player.distanceToSqr(Vec3.atCenterOf(pos)) <= MAX_SPEAKER_INTERACT_DIST_SQ;
     }
 
@@ -322,7 +322,7 @@ public final class ServerQueueManager {
             var entry = it.next();
             SpeakerKey key = entry.getKey();
             ServerLevel lvl = server.getLevel(key.dimension());
-            if (lvl != null && lvl.isLoaded(key.pos()) && !lvl.getBlockState(key.pos()).is(BeatCraftMod.SPEAKER_BLOCK)) {
+            if (lvl != null && lvl.isLoaded(key.pos()) && !lvl.getBlockState(key.pos()).is(Blocks.JUKEBOX)) {
                 it.remove();
                 continue;
             }
@@ -378,14 +378,5 @@ public final class ServerQueueManager {
                 s.modeOrdinal(), s.speakerPos(), s.hasTrack(), s.currentTrack(),
                 s.positionMs(), s.serverEpochMs(), s.paused(), s.looping(), globalSub, s.queue()
         ));
-    }
-
-    public static void removeSpeaker(ResourceKey<Level> dim, BlockPos pos, MinecraftServer server) {
-        QueueRoom removed = SPEAKER_ROOMS.remove(new SpeakerKey(dim, pos));
-        if (removed != null) {
-            removed.current = null;
-            removed.queue.clear();
-            broadcastRoom(null, PlayMode.SPEAKER, dim, pos, removed, server);
-        }
     }
 }
