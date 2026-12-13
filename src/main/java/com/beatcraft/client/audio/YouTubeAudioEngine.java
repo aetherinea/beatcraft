@@ -268,7 +268,7 @@ public final class YouTubeAudioEngine {
         Path tempFile = null;
         try {
             List<StreamCandidate> candidates = resolvePureJavaStreamUrls(videoId);
-            LOGGER.info("Pure-Java resolved {} stream candidates for {}", candidates.size(), videoId);
+            LOGGER.info("Pure-Java resolved {} total stream candidates for {}", candidates.size(), videoId);
             if (candidates.isEmpty()) {
                 if (gen == playGeneration) {
                     statusText = "Stream unavailable";
@@ -349,19 +349,24 @@ public final class YouTubeAudioEngine {
         }
     }
 
-    private record StreamCandidate(String url, String userAgent, String origin) {}
+    private record StreamCandidate(String clientName, String url, String userAgent, String origin) {}
 
     private static List<StreamCandidate> resolvePureJavaStreamUrls(String videoId) {
         List<StreamCandidate> results = new ArrayList<>();
         String playerUrl = null;
+        Integer sts = null;
         try {
             playerUrl = fetchPlayerJsUrl(videoId);
             LOGGER.info("Resolved playerUrl for {}: {}", videoId, playerUrl);
+            if (playerUrl != null) {
+                sts = callRemoteGetSts(playerUrl);
+                LOGGER.info("Resolved sts for {}: {}", videoId, sts);
+            }
         } catch (Exception e) {
-            LOGGER.warn("Failed to fetch playerUrl for {}: {}", videoId, e.getMessage());
+            LOGGER.warn("Failed to fetch playerUrl/sts for {}: {}", videoId, e.getMessage());
         }
 
-        // 1. MWEB + remote cipher (proven working with cipher.kikkia.dev in v0.8)
+        // 1. MWEB + sts + remote cipher
         try {
             JsonObject ctx = new JsonObject();
             ctx.addProperty("clientName", "MWEB");
@@ -369,12 +374,25 @@ public final class YouTubeAudioEngine {
             ctx.addProperty("osName", "Android");
             ctx.addProperty("osVersion", "13");
             String ua = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Mobile Safari/537.36";
-            collectStreamsFromPlayer(videoId, ctx, ua, "https://m.youtube.com", playerUrl, results);
+            collectStreamsFromPlayer("MWEB", videoId, ctx, ua, "https://m.youtube.com", playerUrl, sts, results);
         } catch (Exception e) {
             LOGGER.warn("MWEB player fetch failed: {}", e.getMessage());
         }
 
-        // 2. ANDROID_VR + remote cipher n-decryption
+        // 2. TVHTML5_SIMPLY_EMBEDDED_PLAYER + sts + remote cipher
+        try {
+            JsonObject ctx = new JsonObject();
+            ctx.addProperty("clientName", "TVHTML5_SIMPLY_EMBEDDED_PLAYER");
+            ctx.addProperty("clientVersion", "2.0");
+            JsonObject thirdParty = new JsonObject();
+            thirdParty.addProperty("embedUrl", "https://www.youtube.com/");
+            String ua = "Mozilla/5.0 (SMART-TV; Linux; Tizen 6.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/6.0 TV Safari/538.1";
+            collectStreamsFromPlayer("TVHTML5", videoId, ctx, ua, "https://www.youtube.com", playerUrl, sts, thirdParty, results);
+        } catch (Exception e) {
+            LOGGER.warn("TVHTML5 player fetch failed: {}", e.getMessage());
+        }
+
+        // 3. ANDROID_VR
         try {
             JsonObject ctx = new JsonObject();
             ctx.addProperty("clientName", "ANDROID_VR");
@@ -385,25 +403,9 @@ public final class YouTubeAudioEngine {
             ctx.addProperty("deviceMake", "Oculus");
             ctx.addProperty("deviceModel", "Quest 3");
             String ua = "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
-            collectStreamsFromPlayer(videoId, ctx, ua, null, playerUrl, results);
+            collectStreamsFromPlayer("ANDROID_VR", videoId, ctx, ua, null, playerUrl, null, results);
         } catch (Exception e) {
             LOGGER.warn("ANDROID_VR player fetch failed: {}", e.getMessage());
-        }
-
-        // 3. IOS + remote cipher n-decryption
-        if (results.isEmpty()) {
-            try {
-                JsonObject ctx = new JsonObject();
-                ctx.addProperty("clientName", "IOS");
-                ctx.addProperty("clientVersion", "20.10.4");
-                ctx.addProperty("deviceModel", "iPhone16,2");
-                ctx.addProperty("osName", "iPhone");
-                ctx.addProperty("osVersion", "18.3.2.22D82");
-                String ua = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
-                collectStreamsFromPlayer(videoId, ctx, ua, null, playerUrl, results);
-            } catch (Exception e) {
-                LOGGER.warn("IOS player fetch failed: {}", e.getMessage());
-            }
         }
 
         return results;
@@ -428,15 +430,30 @@ public final class YouTubeAudioEngine {
         return null;
     }
 
-    private static void collectStreamsFromPlayer(String videoId, JsonObject clientCtx, String userAgent,
-                                                 String origin, String playerUrl, List<StreamCandidate> out) throws Exception {
+    private static void collectStreamsFromPlayer(String name, String videoId, JsonObject clientCtx, String userAgent,
+                                                 String origin, String playerUrl, Integer sts,
+                                                 List<StreamCandidate> out) throws Exception {
+        collectStreamsFromPlayer(name, videoId, clientCtx, userAgent, origin, playerUrl, sts, null, out);
+    }
+
+    private static void collectStreamsFromPlayer(String name, String videoId, JsonObject clientCtx, String userAgent,
+                                                 String origin, String playerUrl, Integer sts, JsonObject thirdParty,
+                                                 List<StreamCandidate> out) throws Exception {
         JsonObject root = new JsonObject();
         JsonObject context = new JsonObject();
         context.add("client", clientCtx);
+        if (thirdParty != null) context.add("thirdParty", thirdParty);
         root.add("context", context);
         root.addProperty("videoId", videoId);
         root.addProperty("contentCheckOk", true);
         root.addProperty("racyCheckOk", true);
+        if (sts != null) {
+            JsonObject cpc = new JsonObject();
+            cpc.addProperty("signatureTimestamp", sts);
+            JsonObject pc = new JsonObject();
+            pc.add("contentPlaybackContext", cpc);
+            root.add("playbackContext", pc);
+        }
 
         HttpRequest.Builder reqBuilder = HttpRequest.newBuilder(URI.create("https://www.youtube.com/youtubei/v1/player?prettyPrint=false"))
                 .header("Content-Type", "application/json")
@@ -448,12 +465,18 @@ public final class YouTubeAudioEngine {
 
         HttpResponse<String> resp = HTTP.send(req, HttpResponse.BodyHandlers.ofString());
         if (resp.statusCode() != 200) {
-            LOGGER.warn("InnerTube player HTTP {} for {}", resp.statusCode(), clientCtx.get("clientName").getAsString());
+            LOGGER.warn("InnerTube player HTTP {} for {}", resp.statusCode(), name);
             return;
         }
 
         JsonObject json = JsonParser.parseString(resp.body()).getAsJsonObject();
-        if (!json.has("streamingData")) return;
+        if (!json.has("streamingData")) {
+            String status = json.has("playabilityStatus") && json.getAsJsonObject("playabilityStatus").has("status")
+                    ? json.getAsJsonObject("playabilityStatus").get("status").getAsString()
+                    : "UNKNOWN";
+            LOGGER.warn("InnerTube {} missing streamingData (playability={})", name, status);
+            return;
+        }
         JsonObject streaming = json.getAsJsonObject("streamingData");
 
         List<JsonObject> mp4Audio = new ArrayList<>();
@@ -486,12 +509,15 @@ public final class YouTubeAudioEngine {
         ordered.addAll(mp4Audio);
         ordered.addAll(mp4Muxed);
 
+        int added = 0;
         for (JsonObject f : ordered) {
             String resolved = resolveFormatUrl(f, playerUrl);
             if (resolved != null && !resolved.isEmpty()) {
-                out.add(new StreamCandidate(resolved, userAgent, origin));
+                out.add(new StreamCandidate(name, resolved, userAgent, origin));
+                added++;
             }
         }
+        LOGGER.info("InnerTube {} yielded {} candidates", name, added);
     }
 
     private static String resolveFormatUrl(JsonObject f, String playerUrl) {
@@ -520,6 +546,30 @@ public final class YouTubeAudioEngine {
             if (rawUrl != null) {
                 return callRemoteResolveUrl(rawUrl, playerUrl, s, sp);
             }
+        }
+        return null;
+    }
+
+    private static Integer callRemoteGetSts(String playerUrl) {
+        try {
+            JsonObject body = new JsonObject();
+            body.addProperty("player_url", playerUrl);
+            HttpRequest req = HttpRequest.newBuilder(URI.create(REMOTE_CIPHER_URL + "/get_sts"))
+                    .header("Content-Type", "application/json")
+                    .header("User-Agent", "beatcraft")
+                    .POST(HttpRequest.BodyPublishers.ofString(body.toString()))
+                    .build();
+            HttpResponse<String> resp = HTTP.send(req, HttpResponse.BodyHandlers.ofString());
+            if (resp.statusCode() == 200) {
+                JsonObject obj = JsonParser.parseString(resp.body()).getAsJsonObject();
+                if (obj.has("sts")) {
+                    return Integer.parseInt(obj.get("sts").getAsString());
+                }
+            } else {
+                LOGGER.warn("Remote cipher /get_sts HTTP {}: {}", resp.statusCode(), resp.body());
+            }
+        } catch (Exception e) {
+            LOGGER.warn("Remote cipher /get_sts failed: {}", e.getMessage());
         }
         return null;
     }
@@ -555,22 +605,25 @@ public final class YouTubeAudioEngine {
     private static boolean downloadToFile(StreamCandidate cand, Path dest, long gen) {
         try {
             HttpRequest.Builder reqBuilder = HttpRequest.newBuilder(URI.create(cand.url()))
-                    .header("User-Agent", cand.userAgent());
+                    .header("User-Agent", cand.userAgent())
+                    .header("Range", "bytes=0-");
             if (cand.origin() != null) {
                 reqBuilder.header("Origin", cand.origin()).header("Referer", cand.origin() + "/");
             }
             HttpResponse<InputStream> resp = HTTP.send(reqBuilder.GET().build(), HttpResponse.BodyHandlers.ofInputStream());
             if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
-                LOGGER.warn("Stream HTTP {} for {}", resp.statusCode(), cand.url().substring(0, Math.min(60, cand.url().length())));
+                LOGGER.warn("Stream HTTP {} ({}) for {}", resp.statusCode(), cand.clientName(),
+                        cand.url().substring(0, Math.min(60, cand.url().length())));
                 return false;
             }
             try (InputStream in = resp.body()) {
                 if (gen != playGeneration) return false;
                 Files.copy(in, dest, StandardCopyOption.REPLACE_EXISTING);
             }
+            LOGGER.info("Downloaded {} bytes via {} for playback", Files.size(dest), cand.clientName());
             return Files.size(dest) > 1024;
         } catch (Exception e) {
-            LOGGER.warn("Stream download failed: {}", e.getMessage());
+            LOGGER.warn("Stream download failed ({}): {}", cand.clientName(), e.getMessage());
             return false;
         }
     }
