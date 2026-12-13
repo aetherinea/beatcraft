@@ -22,10 +22,18 @@ public class ServerConfig {
     private static final String DEFAULT_MSG = "You should install these mods and put them in your mods folder for the best experience (in-game YouTube music player & 3D speakers).";
     private static final String DEFAULT_BTN = "Download Mods (Google Drive)";
 
+    private static final String DEFAULT_UPDATE_TITLE = "BeatCraft Update Available";
+    private static final String DEFAULT_UPDATE_MSG = "A newer version of BeatCraft ({server_version}) is on the server (yours: {client_version}). Download the latest mod jar for bug fixes and new features.";
+    private static final String DEFAULT_UPDATE_BTN = "Download Latest BeatCraft";
+
     public String downloadModsUrl = DEFAULT_URL;
     public String promptTitle = DEFAULT_TITLE;
     public String promptMessage = DEFAULT_MSG;
     public String downloadButtonLabel = DEFAULT_BTN;
+    public boolean checkModVersion = true;
+    public String updatePromptTitle = DEFAULT_UPDATE_TITLE;
+    public String updatePromptMessage = DEFAULT_UPDATE_MSG;
+    public String updateButtonLabel = DEFAULT_UPDATE_BTN;
     public int checkDelayTicks = 40;
     public boolean allowGlobalControlForAll = false;
     public int maxQueueSize = 50;
@@ -74,6 +82,9 @@ public class ServerConfig {
         if (promptTitle == null || promptTitle.isBlank()) promptTitle = DEFAULT_TITLE;
         if (promptMessage == null || promptMessage.isBlank()) promptMessage = DEFAULT_MSG;
         if (downloadButtonLabel == null || downloadButtonLabel.isBlank()) downloadButtonLabel = DEFAULT_BTN;
+        if (updatePromptTitle == null || updatePromptTitle.isBlank()) updatePromptTitle = DEFAULT_UPDATE_TITLE;
+        if (updatePromptMessage == null || updatePromptMessage.isBlank()) updatePromptMessage = DEFAULT_UPDATE_MSG;
+        if (updateButtonLabel == null || updateButtonLabel.isBlank()) updateButtonLabel = DEFAULT_UPDATE_BTN;
 
         checkDelayTicks = Math.clamp(checkDelayTicks, 10, 600);
         maxQueueSize = Math.clamp(maxQueueSize, 1, 200);

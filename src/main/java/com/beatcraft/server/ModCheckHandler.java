@@ -4,6 +4,7 @@ import com.beatcraft.config.ServerConfig;
 import com.beatcraft.network.BeatCraftPayloads;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
+import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.core.Holder;
 import net.minecraft.network.chat.ClickEvent;
 import net.minecraft.network.chat.Component;
@@ -27,6 +28,12 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
 public final class ModCheckHandler {
+    private static final String SERVER_VERSION = FabricLoader.getInstance()
+            .getModContainer("beatcraft")
+            .map(c -> c.getMetadata().getVersion().getFriendlyString())
+            .filter(v -> !v.contains("${"))
+            .orElse("0.17.0");
+
     private static final Set<UUID> MODDED_PLAYERS = ConcurrentHashMap.newKeySet();
     private static final Map<UUID, Integer> PENDING_CHECKS = new ConcurrentHashMap<>();
 
@@ -35,10 +42,16 @@ public final class ModCheckHandler {
     public static void register() {
         ServerPlayNetworking.registerGlobalReceiver(BeatCraftPayloads.ClientHelloPayload.TYPE, (payload, context) ->
                 context.server().execute(() -> {
-                    UUID id = context.player().getUUID();
+                    ServerPlayer player = context.player();
+                    UUID id = player.getUUID();
                     MODDED_PLAYERS.add(id);
                     PENDING_CHECKS.remove(id);
-                    ServerQueueManager.onPlayerReady(context.player(), context.server());
+                    ServerQueueManager.onPlayerReady(player, context.server());
+
+                    String clientVer = payload.modVersion() != null ? payload.modVersion().trim() : "";
+                    if (ServerConfig.get().checkModVersion && isClientOutdated(clientVer, SERVER_VERSION)) {
+                        showUpdateDialog(player, clientVer.isEmpty() ? "unknown" : clientVer, SERVER_VERSION);
+                    }
                 })
         );
 
@@ -83,27 +96,62 @@ public final class ModCheckHandler {
         }
     }
 
+    private static boolean isClientOutdated(String clientVer, String serverVer) {
+        if (clientVer == null || clientVer.isEmpty()) return true;
+        if (clientVer.equals(serverVer)) return false;
+
+        String[] cParts = clientVer.split("[^0-9]+");
+        String[] sParts = serverVer.split("[^0-9]+");
+        int len = Math.max(cParts.length, sParts.length);
+        for (int i = 0; i < len; i++) {
+            int c = (i < cParts.length && !cParts[i].isEmpty()) ? parseIntSafe(cParts[i]) : 0;
+            int s = (i < sParts.length && !sParts[i].isEmpty()) ? parseIntSafe(sParts[i]) : 0;
+            if (c != s) return c < s;
+        }
+        return false;
+    }
+
+    private static int parseIntSafe(String s) {
+        try {
+            return Integer.parseInt(s);
+        } catch (NumberFormatException e) {
+            return 0;
+        }
+    }
+
     private static void showInstallDialog(ServerPlayer player) {
         ServerConfig cfg = ServerConfig.get();
+        showUrlDialog(player, cfg.promptTitle, cfg.promptMessage, cfg.downloadButtonLabel, cfg.downloadModsUrl);
+    }
+
+    private static void showUpdateDialog(ServerPlayer player, String clientVer, String serverVer) {
+        ServerConfig cfg = ServerConfig.get();
+        String msg = cfg.updatePromptMessage
+                .replace("{client_version}", clientVer)
+                .replace("{server_version}", serverVer);
+        showUrlDialog(player, cfg.updatePromptTitle, msg, cfg.updateButtonLabel, cfg.downloadModsUrl);
+    }
+
+    private static void showUrlDialog(ServerPlayer player, String title, String message, String buttonLabel, String url) {
         try {
-            URI uri = URI.create(cfg.downloadModsUrl);
+            URI uri = URI.create(url);
             CommonDialogData common = new CommonDialogData(
-                    Component.literal(cfg.promptTitle),
+                    Component.literal(title),
                     Optional.empty(),
                     true,
                     false,
                     DialogAction.CLOSE,
-                    List.of(new PlainMessage(Component.literal(cfg.promptMessage), 260)),
+                    List.of(new PlainMessage(Component.literal(message), 260)),
                     List.of()
             );
             ActionButton downloadBtn = new ActionButton(
-                    new CommonButtonData(Component.literal(cfg.downloadButtonLabel), Optional.empty(), 200),
+                    new CommonButtonData(Component.literal(buttonLabel), Optional.empty(), 200),
                     Optional.of(new StaticAction(new ClickEvent.OpenUrl(uri)))
             );
             Dialog dialog = new NoticeDialog(common, downloadBtn);
             player.openDialog(Holder.direct(dialog));
         } catch (Exception e) {
-            player.sendSystemMessage(Component.literal(cfg.promptMessage + " -> " + cfg.downloadModsUrl));
+            player.sendSystemMessage(Component.literal(message + " -> " + url));
         }
     }
 }
