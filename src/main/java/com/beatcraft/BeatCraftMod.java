@@ -6,7 +6,6 @@ import com.beatcraft.server.ModCheckHandler;
 import com.beatcraft.server.ServerQueueManager;
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
-import net.fabricmc.fabric.api.entity.event.v1.ServerEntityWorldChangeEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.event.player.PlayerBlockBreakEvents;
@@ -36,9 +35,6 @@ public class BeatCraftMod implements ModInitializer {
             ServerConfig.load();
             ServerQueueManager.init(server);
         });
-        ServerEntityWorldChangeEvents.AFTER_PLAYER_CHANGE_WORLD.register((player, origin, destination) ->
-                ServerQueueManager.onPlayerChangeWorld(player, destination.getServer())
-        );
 
         // Right-click any Jukebox to open the dedicated Jukebox Speaker menu
         // (If holding a vanilla music disc without sneaking, let vanilla Jukebox handle it)

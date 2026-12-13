@@ -40,7 +40,7 @@ public class BeatCraftClient implements ClientModInitializer {
                 String ver = FabricLoader.getInstance().getModContainer("beatcraft")
                         .map(c -> c.getMetadata().getVersion().getFriendlyString())
                         .filter(v -> !v.contains("${"))
-                        .orElse("0.25.0");
+                        .orElse("0.26.0");
                 ClientPlayNetworking.send(new ClientHelloPayload(ver));
             }
         });

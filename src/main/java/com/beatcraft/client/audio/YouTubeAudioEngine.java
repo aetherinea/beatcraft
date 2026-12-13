@@ -1,6 +1,7 @@
 package com.beatcraft.client.audio;
 
 import com.beatcraft.network.BeatCraftPayloads.JamStatePayload;
+import com.beatcraft.network.BeatCraftPayloads.PlaylistDetailPayload;
 import com.beatcraft.network.BeatCraftPayloads.PlaylistSummary;
 import com.beatcraft.network.BeatCraftPayloads.PlayMode;
 import com.beatcraft.network.BeatCraftPayloads.SyncStatePayload;
@@ -652,7 +653,7 @@ public final class YouTubeAudioEngine {
             manager.loadItem(url, new AudioLoadResultHandler() {
                 @Override
                 public void trackLoaded(AudioTrack track) {
-                    if (ch.destroyed || gen != ch.playGeneration.get().get() || !requestedId.equals(ch.activeVideoId)) return;
+                    if (ch.destroyed || gen != ch.playGeneration.get() || !requestedId.equals(ch.activeVideoId)) return;
                     SyncStatePayload latest = ch.sync;
                     long livePos = (latest != null)
                             ? (latest.paused() ? latest.positionMs() : latest.positionMs() + Math.clamp(System.currentTimeMillis() - latest.serverEpochMs(), 0L, 10000L))
@@ -666,7 +667,7 @@ public final class YouTubeAudioEngine {
                 }
                 @Override public void playlistLoaded(AudioPlaylist playlist) {}
                 @Override public void noMatches() {
-                    if (gen == ch.playGeneration.get().get() && requestedId.equals(ch.activeVideoId)) {
+                    if (gen == ch.playGeneration.get() && requestedId.equals(ch.activeVideoId)) {
                         ch.statusText = "Stream unavailable";
                         ch.activeVideoId = "";
                         FAILED_RESOLVE_UNTIL_MS.put(requestedId, System.currentTimeMillis() + 10000L);
@@ -674,7 +675,7 @@ public final class YouTubeAudioEngine {
                 }
                 @Override public void loadFailed(FriendlyException exception) {
                     LOGGER.error("Failed to load YouTube audio on {} for {}", channelKey, requestedId, exception);
-                    if (gen == ch.playGeneration.get().get() && requestedId.equals(ch.activeVideoId)) {
+                    if (gen == ch.playGeneration.get() && requestedId.equals(ch.activeVideoId)) {
                         ch.statusText = "Load failed (check log)";
                         ch.activeVideoId = "";
                         FAILED_RESOLVE_UNTIL_MS.put(requestedId, System.currentTimeMillis() + 10000L);
