@@ -58,7 +58,7 @@ public final class YouTubeAudioEngine {
     private static final AudioDataFormat PCM_FORMAT = new Pcm16AudioDataFormat(2, SAMPLE_RATE, 960, false);
     private static final int AL_BUFFER_COUNT = 8;
     private static final String REMOTE_CIPHER_URL = "https://cipher.kikkia.dev";
-    private static final Pattern JS_URL_PATTERN = Pattern.compile("\"jsUrl\"\\s*:\\s*\"(/s/player/[^\"]+)\"");
+    private static final Pattern PLAYER_JS_PATTERN = Pattern.compile("(/s/player/[a-zA-Z0-9_-]+/[^\"\\\\]+?/base\\.js)");
 
     private static final HttpClient HTTP = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(12))
@@ -268,6 +268,7 @@ public final class YouTubeAudioEngine {
         Path tempFile = null;
         try {
             List<StreamCandidate> candidates = resolvePureJavaStreamUrls(videoId);
+            LOGGER.info("Pure-Java resolved {} stream candidates for {}", candidates.size(), videoId);
             if (candidates.isEmpty()) {
                 if (gen == playGeneration) {
                     statusText = "Stream unavailable";
@@ -280,7 +281,7 @@ public final class YouTubeAudioEngine {
             boolean downloaded = false;
             for (StreamCandidate cand : candidates) {
                 if (!running || gen != playGeneration) return;
-                if (downloadToFile(cand.url(), cand.userAgent(), tempFile, gen)) {
+                if (downloadToFile(cand, tempFile, gen)) {
                     downloaded = true;
                     break;
                 }
@@ -348,12 +349,32 @@ public final class YouTubeAudioEngine {
         }
     }
 
-    private record StreamCandidate(String url, String userAgent) {}
+    private record StreamCandidate(String url, String userAgent, String origin) {}
 
     private static List<StreamCandidate> resolvePureJavaStreamUrls(String videoId) {
         List<StreamCandidate> results = new ArrayList<>();
+        String playerUrl = null;
+        try {
+            playerUrl = fetchPlayerJsUrl(videoId);
+            LOGGER.info("Resolved playerUrl for {}: {}", videoId, playerUrl);
+        } catch (Exception e) {
+            LOGGER.warn("Failed to fetch playerUrl for {}: {}", videoId, e.getMessage());
+        }
 
-        // 1. Try ANDROID_VR (returns direct un-ciphered URLs on most videos)
+        // 1. MWEB + remote cipher (proven working with cipher.kikkia.dev in v0.8)
+        try {
+            JsonObject ctx = new JsonObject();
+            ctx.addProperty("clientName", "MWEB");
+            ctx.addProperty("clientVersion", "2.20250219.01.00");
+            ctx.addProperty("osName", "Android");
+            ctx.addProperty("osVersion", "13");
+            String ua = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Mobile Safari/537.36";
+            collectStreamsFromPlayer(videoId, ctx, ua, "https://m.youtube.com", playerUrl, results);
+        } catch (Exception e) {
+            LOGGER.warn("MWEB player fetch failed: {}", e.getMessage());
+        }
+
+        // 2. ANDROID_VR + remote cipher n-decryption
         try {
             JsonObject ctx = new JsonObject();
             ctx.addProperty("clientName", "ANDROID_VR");
@@ -364,12 +385,12 @@ public final class YouTubeAudioEngine {
             ctx.addProperty("deviceMake", "Oculus");
             ctx.addProperty("deviceModel", "Quest 3");
             String ua = "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
-            collectStreamsFromPlayer(videoId, ctx, ua, null, results);
+            collectStreamsFromPlayer(videoId, ctx, ua, null, playerUrl, results);
         } catch (Exception e) {
-            LOGGER.debug("ANDROID_VR player fetch failed: {}", e.getMessage());
+            LOGGER.warn("ANDROID_VR player fetch failed: {}", e.getMessage());
         }
 
-        // 2. Try IOS
+        // 3. IOS + remote cipher n-decryption
         if (results.isEmpty()) {
             try {
                 JsonObject ctx = new JsonObject();
@@ -379,44 +400,36 @@ public final class YouTubeAudioEngine {
                 ctx.addProperty("osName", "iPhone");
                 ctx.addProperty("osVersion", "18.3.2.22D82");
                 String ua = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
-                collectStreamsFromPlayer(videoId, ctx, ua, null, results);
+                collectStreamsFromPlayer(videoId, ctx, ua, null, playerUrl, results);
             } catch (Exception e) {
-                LOGGER.debug("IOS player fetch failed: {}", e.getMessage());
+                LOGGER.warn("IOS player fetch failed: {}", e.getMessage());
             }
-        }
-
-        // 3. Try MWEB + remote cipher (confirmed working with cipher.kikkia.dev)
-        try {
-            String playerUrl = fetchPlayerJsUrl(videoId);
-            JsonObject ctx = new JsonObject();
-            ctx.addProperty("clientName", "MWEB");
-            ctx.addProperty("clientVersion", "2.20250219.01.00");
-            ctx.addProperty("osName", "Android");
-            ctx.addProperty("osVersion", "13");
-            String ua = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Mobile Safari/537.36";
-            collectStreamsFromPlayer(videoId, ctx, ua, playerUrl, results);
-        } catch (Exception e) {
-            LOGGER.warn("MWEB player fetch failed: {}", e.getMessage());
         }
 
         return results;
     }
 
     private static String fetchPlayerJsUrl(String videoId) throws Exception {
-        HttpRequest req = HttpRequest.newBuilder(URI.create("https://www.youtube.com/embed/" + videoId))
-                .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36")
-                .GET()
-                .build();
-        HttpResponse<String> resp = HTTP.send(req, HttpResponse.BodyHandlers.ofString());
-        Matcher m = JS_URL_PATTERN.matcher(resp.body());
-        if (m.find()) {
-            return "https://www.youtube.com" + m.group(1);
+        for (String pageUrl : List.of(
+                "https://www.youtube.com/watch?v=" + videoId,
+                "https://www.youtube.com/embed/" + videoId
+        )) {
+            HttpRequest req = HttpRequest.newBuilder(URI.create(pageUrl))
+                    .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36")
+                    .header("Accept-Language", "en-US,en;q=0.9")
+                    .GET()
+                    .build();
+            HttpResponse<String> resp = HTTP.send(req, HttpResponse.BodyHandlers.ofString());
+            Matcher m = PLAYER_JS_PATTERN.matcher(resp.body());
+            if (m.find()) {
+                return "https://www.youtube.com" + m.group(1);
+            }
         }
         return null;
     }
 
     private static void collectStreamsFromPlayer(String videoId, JsonObject clientCtx, String userAgent,
-                                                 String playerUrl, List<StreamCandidate> out) throws Exception {
+                                                 String origin, String playerUrl, List<StreamCandidate> out) throws Exception {
         JsonObject root = new JsonObject();
         JsonObject context = new JsonObject();
         context.add("client", clientCtx);
@@ -425,14 +438,19 @@ public final class YouTubeAudioEngine {
         root.addProperty("contentCheckOk", true);
         root.addProperty("racyCheckOk", true);
 
-        HttpRequest req = HttpRequest.newBuilder(URI.create("https://www.youtube.com/youtubei/v1/player?prettyPrint=false"))
+        HttpRequest.Builder reqBuilder = HttpRequest.newBuilder(URI.create("https://www.youtube.com/youtubei/v1/player?prettyPrint=false"))
                 .header("Content-Type", "application/json")
-                .header("User-Agent", userAgent)
-                .POST(HttpRequest.BodyPublishers.ofString(root.toString()))
-                .build();
+                .header("User-Agent", userAgent);
+        if (origin != null) {
+            reqBuilder.header("Origin", origin).header("Referer", origin + "/");
+        }
+        HttpRequest req = reqBuilder.POST(HttpRequest.BodyPublishers.ofString(root.toString())).build();
 
         HttpResponse<String> resp = HTTP.send(req, HttpResponse.BodyHandlers.ofString());
-        if (resp.statusCode() != 200) return;
+        if (resp.statusCode() != 200) {
+            LOGGER.warn("InnerTube player HTTP {} for {}", resp.statusCode(), clientCtx.get("clientName").getAsString());
+            return;
+        }
 
         JsonObject json = JsonParser.parseString(resp.body()).getAsJsonObject();
         if (!json.has("streamingData")) return;
@@ -471,7 +489,7 @@ public final class YouTubeAudioEngine {
         for (JsonObject f : ordered) {
             String resolved = resolveFormatUrl(f, playerUrl);
             if (resolved != null && !resolved.isEmpty()) {
-                out.add(new StreamCandidate(resolved, userAgent));
+                out.add(new StreamCandidate(resolved, userAgent, origin));
             }
         }
     }
@@ -479,7 +497,7 @@ public final class YouTubeAudioEngine {
     private static String resolveFormatUrl(JsonObject f, String playerUrl) {
         if (f.has("url")) {
             String direct = f.get("url").getAsString();
-            if (playerUrl != null && direct.contains("n=")) {
+            if (playerUrl != null && (direct.contains("&n=") || direct.contains("?n="))) {
                 String deciphered = callRemoteResolveUrl(direct, playerUrl, null, null);
                 return deciphered != null ? deciphered : direct;
             }
@@ -525,6 +543,8 @@ public final class YouTubeAudioEngine {
                 if (obj.has("resolved_url")) {
                     return obj.get("resolved_url").getAsString();
                 }
+            } else {
+                LOGGER.warn("Remote cipher HTTP {}: {}", resp.statusCode(), resp.body());
             }
         } catch (Exception e) {
             LOGGER.warn("Remote cipher resolve_url failed: {}", e.getMessage());
@@ -532,15 +552,16 @@ public final class YouTubeAudioEngine {
         return null;
     }
 
-    private static boolean downloadToFile(String url, String userAgent, Path dest, long gen) {
+    private static boolean downloadToFile(StreamCandidate cand, Path dest, long gen) {
         try {
-            HttpRequest req = HttpRequest.newBuilder(URI.create(url))
-                    .header("User-Agent", userAgent)
-                    .GET()
-                    .build();
-            HttpResponse<InputStream> resp = HTTP.send(req, HttpResponse.BodyHandlers.ofInputStream());
+            HttpRequest.Builder reqBuilder = HttpRequest.newBuilder(URI.create(cand.url()))
+                    .header("User-Agent", cand.userAgent());
+            if (cand.origin() != null) {
+                reqBuilder.header("Origin", cand.origin()).header("Referer", cand.origin() + "/");
+            }
+            HttpResponse<InputStream> resp = HTTP.send(reqBuilder.GET().build(), HttpResponse.BodyHandlers.ofInputStream());
             if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
-                LOGGER.warn("Stream HTTP {} for {}", resp.statusCode(), url.substring(0, Math.min(60, url.length())));
+                LOGGER.warn("Stream HTTP {} for {}", resp.statusCode(), cand.url().substring(0, Math.min(60, cand.url().length())));
                 return false;
             }
             try (InputStream in = resp.body()) {
