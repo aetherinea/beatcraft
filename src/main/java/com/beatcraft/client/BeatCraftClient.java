@@ -7,6 +7,7 @@ import com.beatcraft.client.ui.SpeakerScreen;
 import com.beatcraft.network.BeatCraftPayloads.*;
 import com.mojang.blaze3d.platform.InputConstants;
 import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.loader.api.FabricLoader;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
@@ -34,12 +35,18 @@ public class BeatCraftClient implements ClientModInitializer {
                 CATEGORY
         ));
 
-        ClientPlayConnectionEvents.JOIN.register((handler, sender, client) ->
-                ClientPlayNetworking.send(new ClientHelloPayload("0.21.0"))
-        );
+        ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> {
+            if (ClientPlayNetworking.canSend(ClientHelloPayload.TYPE)) {
+                String ver = FabricLoader.getInstance().getModContainer("beatcraft")
+                        .map(c -> c.getMetadata().getVersion().getFriendlyString())
+                        .filter(v -> !v.contains("${"))
+                        .orElse("0.23.0");
+                ClientPlayNetworking.send(new ClientHelloPayload(ver));
+            }
+        });
 
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) ->
-                YouTubeAudioEngine.stopPlayback()
+                client.execute(YouTubeAudioEngine::stopPlayback)
         );
 
         ClientLifecycleEvents.CLIENT_STOPPING.register(client ->
@@ -62,6 +69,10 @@ public class BeatCraftClient implements ClientModInitializer {
                 context.client().execute(() -> YouTubeAudioEngine.setLatestPlaylists(payload.playlists()))
         );
 
+        ClientPlayNetworking.registerGlobalReceiver(PlaylistDetailPayload.TYPE, (payload, context) ->
+                context.client().execute(() -> YouTubeAudioEngine.setLatestPlaylistDetail(payload))
+        );
+
         ClientPlayNetworking.registerGlobalReceiver(OpenMenuPayload.TYPE, (payload, context) ->
                 context.client().execute(() -> {
                     int idx = Math.clamp(payload.modeOrdinal(), 0, PlayMode.values().length - 1);
@@ -76,15 +87,18 @@ public class BeatCraftClient implements ClientModInitializer {
 
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
             YouTubeAudioEngine.tickClient();
-            while (openMenuKey.consumeClick()) {
-                SyncStatePayload mainSync = YouTubeAudioEngine.getMainSync();
-                PlayMode initial = PlayMode.PERSONAL;
-                if (mainSync != null) {
-                    int idx = Math.clamp(mainSync.modeOrdinal(), 0, PlayMode.values().length - 1);
-                    PlayMode m = PlayMode.values()[idx];
-                    if (m != PlayMode.SPEAKER) initial = m;
+            if (openMenuKey.consumeClick()) {
+                while (openMenuKey.consumeClick()) {}
+                if (client.player != null && ClientPlayNetworking.canSend(SearchRequestPayload.TYPE)) {
+                    SyncStatePayload mainSync = YouTubeAudioEngine.getMainSync();
+                    PlayMode initial = PlayMode.PERSONAL;
+                    if (mainSync != null) {
+                        int idx = Math.clamp(mainSync.modeOrdinal(), 0, PlayMode.values().length - 1);
+                        PlayMode m = PlayMode.values()[idx];
+                        if (m != PlayMode.SPEAKER) initial = m;
+                    }
+                    client.gui.setScreen(new BeatCraftScreen(initial));
                 }
-                client.gui.setScreen(new BeatCraftScreen(initial));
             }
         });
 

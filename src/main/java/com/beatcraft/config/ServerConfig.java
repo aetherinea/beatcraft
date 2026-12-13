@@ -55,6 +55,9 @@ public class ServerConfig {
                     loaded.validate();
                     INSTANCE = loaded;
                     shouldSave = true;
+                } else {
+                    INSTANCE = new ServerConfig();
+                    shouldSave = true;
                 }
             } catch (IOException | JsonParseException e) {
                 LOGGER.error("Failed to read beatcraft-server.json, using defaults", e);
@@ -70,10 +73,15 @@ public class ServerConfig {
             downloadModsUrl = DEFAULT_URL;
         } else {
             try {
-                URI uri = URI.create(downloadModsUrl.trim());
+                String trimmed = downloadModsUrl.trim();
+                URI uri = URI.create(trimmed);
                 String scheme = uri.getScheme();
-                if (scheme == null || (!scheme.equalsIgnoreCase("http") && !scheme.equalsIgnoreCase("https"))) {
+                String host = uri.getHost();
+                if (scheme == null || (!scheme.equalsIgnoreCase("http") && !scheme.equalsIgnoreCase("https"))
+                        || host == null || host.isBlank()) {
                     downloadModsUrl = DEFAULT_URL;
+                } else {
+                    downloadModsUrl = trimmed;
                 }
             } catch (IllegalArgumentException e) {
                 downloadModsUrl = DEFAULT_URL;

@@ -32,7 +32,7 @@ public final class ModCheckHandler {
             .getModContainer("beatcraft")
             .map(c -> c.getMetadata().getVersion().getFriendlyString())
             .filter(v -> !v.contains("${"))
-            .orElse("0.21.0");
+            .orElse("0.23.0");
 
     private static final Set<UUID> MODDED_PLAYERS = ConcurrentHashMap.newKeySet();
     private static final Map<UUID, Integer> PENDING_CHECKS = new ConcurrentHashMap<>();
@@ -44,13 +44,14 @@ public final class ModCheckHandler {
                 context.server().execute(() -> {
                     ServerPlayer player = context.player();
                     UUID id = player.getUUID();
-                    MODDED_PLAYERS.add(id);
                     PENDING_CHECKS.remove(id);
-                    ServerQueueManager.onPlayerReady(player, context.server());
+                    if (MODDED_PLAYERS.add(id)) {
+                        ServerQueueManager.onPlayerReady(player, context.server());
 
-                    String clientVer = payload.modVersion() != null ? payload.modVersion().trim() : "";
-                    if (ServerConfig.get().checkModVersion && isClientOutdated(clientVer, SERVER_VERSION)) {
-                        showUpdateDialog(player, clientVer.isEmpty() ? "unknown" : clientVer, SERVER_VERSION);
+                        String clientVer = payload.modVersion() != null ? payload.modVersion().trim() : "";
+                        if (ServerConfig.get().checkModVersion && isClientOutdated(clientVer, SERVER_VERSION)) {
+                            showUpdateDialog(player, clientVer.isEmpty() ? "unknown" : clientVer, SERVER_VERSION);
+                        }
                     }
                 })
         );
@@ -100,15 +101,19 @@ public final class ModCheckHandler {
         if (clientVer == null || clientVer.isEmpty()) return true;
         if (clientVer.equals(serverVer)) return false;
 
-        String[] cParts = clientVer.split("[^0-9]+");
-        String[] sParts = serverVer.split("[^0-9]+");
+        String cClean = clientVer.trim().replaceFirst("^[^0-9]+", "");
+        String sClean = serverVer.trim().replaceFirst("^[^0-9]+", "");
+        String cBase = cClean.split("-", 2)[0];
+        String sBase = sClean.split("-", 2)[0];
+        String[] cParts = cBase.split("[^0-9]+");
+        String[] sParts = sBase.split("[^0-9]+");
         int len = Math.max(cParts.length, sParts.length);
         for (int i = 0; i < len; i++) {
             int c = (i < cParts.length && !cParts[i].isEmpty()) ? parseIntSafe(cParts[i]) : 0;
             int s = (i < sParts.length && !sParts[i].isEmpty()) ? parseIntSafe(sParts[i]) : 0;
             if (c != s) return c < s;
         }
-        return false;
+        return cClean.contains("-") && !sClean.contains("-");
     }
 
     private static int parseIntSafe(String s) {
@@ -134,7 +139,7 @@ public final class ModCheckHandler {
 
     private static void showUrlDialog(ServerPlayer player, String title, String message, String buttonLabel, String url) {
         try {
-            URI uri = URI.create(url);
+            URI uri = URI.create(url.trim());
             CommonDialogData common = new CommonDialogData(
                     Component.literal(title),
                     Optional.empty(),

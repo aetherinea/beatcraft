@@ -6,6 +6,7 @@ import com.beatcraft.server.ModCheckHandler;
 import com.beatcraft.server.ServerQueueManager;
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
+import net.fabricmc.fabric.api.entity.event.v1.ServerEntityWorldChangeEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.event.player.PlayerBlockBreakEvents;
@@ -31,16 +32,25 @@ public class BeatCraftMod implements ModInitializer {
         ServerQueueManager.registerNetworking();
         ModCheckHandler.register();
 
-        ServerLifecycleEvents.SERVER_STARTING.register(ServerQueueManager::init);
+        ServerLifecycleEvents.SERVER_STARTING.register(server -> {
+            ServerConfig.load();
+            ServerQueueManager.init(server);
+        });
+        ServerEntityWorldChangeEvents.AFTER_PLAYER_CHANGE_WORLD.register((player, origin, destination) ->
+                ServerQueueManager.onPlayerChangeWorld(player, destination.getServer())
+        );
 
         // Right-click any Jukebox to open the dedicated Jukebox Speaker menu
         // (If holding a vanilla music disc without sneaking, let vanilla Jukebox handle it)
         UseBlockCallback.EVENT.register((player, world, hand, hitResult) -> {
             if (!world.isClientSide() && hand == InteractionHand.MAIN_HAND) {
                 BlockPos pos = hitResult.getBlockPos();
-                if (world.getBlockState(pos).is(Blocks.JUKEBOX) && player instanceof ServerPlayer sp) {
+                if (world.getBlockState(pos).is(Blocks.JUKEBOX) && player instanceof ServerPlayer sp && !sp.isSpectator()) {
                     ItemStack held = player.getItemInHand(hand);
                     if (held.has(DataComponents.JUKEBOX_PLAYABLE) && !player.isShiftKeyDown()) {
+                        return InteractionResult.PASS;
+                    }
+                    if (player.isShiftKeyDown() && !held.isEmpty()) {
                         return InteractionResult.PASS;
                     }
                     if (!ModCheckHandler.isModded(sp.getUUID())) {
@@ -82,9 +92,7 @@ public class BeatCraftMod implements ModInitializer {
             ServerQueueManager.tick(server);
         });
 
-        ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
-            ServerQueueManager.shutdown();
-            ModCheckHandler.clearAll();
-        });
+        ServerLifecycleEvents.SERVER_STOPPING.register(server -> ServerQueueManager.shutdown());
+        ServerLifecycleEvents.SERVER_STOPPED.register(server -> ModCheckHandler.clearAll());
     }
 }
