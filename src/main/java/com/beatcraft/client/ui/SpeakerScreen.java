@@ -49,13 +49,17 @@ public class SpeakerScreen extends Screen {
 
         int ctrlY = panelY + panelH - 30;
         addRenderableWidget(Button.builder(Component.literal("Play/Pause"), b -> sendControl(ControlAction.PLAY_PAUSE, -1))
-                .bounds(panelX + 14, ctrlY, 68, 20).build());
+                .bounds(panelX + 14, ctrlY, 60, 20).build());
         addRenderableWidget(Button.builder(Component.literal("Skip"), b -> sendControl(ControlAction.SKIP, -1))
-                .bounds(panelX + 86, ctrlY, 44, 20).build());
+                .bounds(panelX + 77, ctrlY, 34, 20).build());
         addRenderableWidget(Button.builder(Component.literal("Loop"), b -> sendControl(ControlAction.LOOP, -1))
-                .bounds(panelX + 134, ctrlY, 44, 20).build());
+                .bounds(panelX + 114, ctrlY, 34, 20).build());
         addRenderableWidget(Button.builder(Component.literal("Stop"), b -> sendControl(ControlAction.CLEAR, -1))
-                .bounds(panelX + 182, ctrlY, 44, 20).build());
+                .bounds(panelX + 151, ctrlY, 34, 20).build());
+        addRenderableWidget(Button.builder(Component.literal(YouTubeAudioEngine.isMuted(PlayMode.SPEAKER, speakerPos) ? "Unmute" : "Mute"), b -> {
+            YouTubeAudioEngine.toggleMute(PlayMode.SPEAKER, speakerPos);
+            b.setMessage(Component.literal(YouTubeAudioEngine.isMuted(PlayMode.SPEAKER, speakerPos) ? "Unmute" : "Mute"));
+        }).bounds(panelX + 188, ctrlY, 46, 20).build());
 
         sendControl(ControlAction.REQUEST_SYNC, -1);
     }
@@ -82,7 +86,7 @@ public class SpeakerScreen extends Screen {
                 panelX + 14, panelY + 14, 0xFFFFD18A);
 
         List<TrackInfo> results = YouTubeAudioEngine.getLastSearchResults();
-        SyncStatePayload sync = YouTubeAudioEngine.getViewSync(PlayMode.SPEAKER);
+        SyncStatePayload sync = YouTubeAudioEngine.getSpeakerViewSync(speakerPos);
 
         int listY = panelY + 62;
         if (!results.isEmpty()) {
@@ -136,9 +140,9 @@ public class SpeakerScreen extends Screen {
             gfx.fill(bx, npY + 15 - bh, bx + 2, npY + 15, 0xFFFFA94D);
         }
 
-        int volX = panelX + 236;
+        int volX = panelX + 240;
         int volY = panelY + panelH - 22;
-        int volW = 98;
+        int volW = 96;
         gfx.fill(volX, volY, volX + volW, volY + 4, 0xFF2B324A);
         int fillW = (int) (volW * YouTubeAudioEngine.getVolume());
         gfx.fill(volX, volY, volX + fillW, volY + 4, 0xFFFFA94D);
@@ -172,7 +176,7 @@ public class SpeakerScreen extends Screen {
                     rowY += 19;
                 }
             } else {
-                SyncStatePayload sync = YouTubeAudioEngine.getViewSync(PlayMode.SPEAKER);
+                SyncStatePayload sync = YouTubeAudioEngine.getSpeakerViewSync(speakerPos);
                 if (sync != null && !sync.queue().isEmpty()) {
                     int rowY = listY + 12;
                     for (int i = 0; i < Math.min(5, sync.queue().size()); i++) {
@@ -191,10 +195,10 @@ public class SpeakerScreen extends Screen {
                 }
             }
 
-            int volX = panelX + 236, volY = panelY + panelH - 26;
+            int volX = panelX + 240, volY = panelY + panelH - 26;
             if (mouseX >= volX && mouseX <= volX + 98 && mouseY >= volY && mouseY <= volY + 14) {
                 draggingVolume = true;
-                YouTubeAudioEngine.setVolume((float) (mouseX - volX) / 98f);
+                YouTubeAudioEngine.setVolume((float) (mouseX - volX) / 96f);
                 return true;
             }
         }
@@ -204,8 +208,8 @@ public class SpeakerScreen extends Screen {
     @Override
     public boolean mouseDragged(MouseButtonEvent event, double dx, double dy) {
         if (draggingVolume && event.button() == InputConstants.MOUSE_BUTTON_LEFT) {
-            int volX = panelX + 236;
-            YouTubeAudioEngine.setVolume((float) (event.x() - volX) / 98f);
+            int volX = panelX + 240;
+            YouTubeAudioEngine.setVolume((float) (event.x() - volX) / 96f);
             return true;
         }
         return super.mouseDragged(event, dx, dy);

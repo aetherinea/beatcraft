@@ -559,7 +559,10 @@ public final class ServerQueueManager {
         }
     }
 
+    private static int tickCounter = 0;
+
     public static void tick(MinecraftServer server) {
+        tickCounter++;
         checkAdvance(GLOBAL_ROOM, PlayMode.GLOBAL, Level.OVERWORLD, BlockPos.ZERO, null, server);
         for (var entry : PERSONAL_ROOMS.entrySet()) {
             ServerPlayer p = server.getPlayerList().getPlayer(entry.getKey());
@@ -579,6 +582,9 @@ public final class ServerQueueManager {
                 continue;
             }
             checkAdvance(entry.getValue(), PlayMode.SPEAKER, key.dimension(), key.pos(), null, server);
+            if (tickCounter % 40 == 0 && entry.getValue().current != null && !entry.getValue().paused) {
+                broadcastRoom(null, PlayMode.SPEAKER, key.dimension(), key.pos(), entry.getValue(), true, server);
+            }
         }
     }
 

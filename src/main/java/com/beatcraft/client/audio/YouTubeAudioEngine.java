@@ -44,11 +44,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.time.Duration;
-import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.EnumMap;
-import java.util.List;
-import java.util.Map;
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -59,6 +56,7 @@ public final class YouTubeAudioEngine {
     private static final int AL_BUFFER_COUNT = 8;
     private static final String REMOTE_CIPHER_URL = "https://cipher.kikkia.dev";
     private static final Pattern PLAYER_JS_PATTERN = Pattern.compile("(/s/player/[a-zA-Z0-9_-]+/[^\"\\\\]+?/base\\.js)");
+    private static final String MAIN_CHANNEL_KEY = "MAIN";
 
     private static final HttpClient HTTP = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(12))
@@ -66,34 +64,260 @@ public final class YouTubeAudioEngine {
             .build();
 
     private static AudioPlayerManager manager;
-    private static AudioPlayer player;
-    private static Thread audioThread;
-    private static volatile Thread pureJavaThread;
     private static volatile boolean running = true;
     private static volatile boolean nativeDecodersAvailable = true;
-
-    // OpenAL state
-    private static int alSource = 0;
-    private static int[] alBuffers = null;
-    private static int nextInitialBuffer = 0;
-    private static boolean useOpenAl = true;
+    private static boolean openAlSupported = true;
     private static boolean backendLogged = false;
 
-    // Java Sound fallback state
-    private static SourceDataLine line;
+    private static final Map<String, AudioChannel> CHANNELS = new ConcurrentHashMap<>();
+    private static final Set<String> MUTED_SOURCES = ConcurrentHashMap.newKeySet();
 
     private static volatile float masterVolume = 0.7f;
-    private static volatile String activeVideoId = "";
-    private static volatile long playGeneration = 0L;
-    private static volatile String statusText = "";
     private static volatile SyncStatePayload latestSync = null;
     private static volatile List<TrackInfo> lastSearchResults = List.of();
     private static final Map<PlayMode, SyncStatePayload> viewSyncByMode = new EnumMap<>(PlayMode.class);
+    private static final Map<BlockPos, SyncStatePayload> speakerViewSync = new ConcurrentHashMap<>();
     private static volatile JamStatePayload latestJamState = null;
-    private static volatile float spatialGain = 1.0f;
-    private static volatile boolean pureJavaPaused = false;
 
     private YouTubeAudioEngine() {}
+
+    private static final class AudioChannel {
+        final String key;
+        final boolean isSpeaker;
+        final BlockPos speakerPos;
+
+        AudioPlayer player;
+        Thread audioThread;
+        volatile Thread pureJavaThread;
+
+        int alSource = 0;
+        int[] alBuffers = null;
+        int nextInitialBuffer = 0;
+        SourceDataLine line = null;
+
+        volatile String activeVideoId = "";
+        volatile long playGeneration = 0L;
+        volatile String statusText = "";
+        volatile SyncStatePayload sync = null;
+        volatile boolean paused = false;
+        volatile float spatialGain = 1.0f;
+
+        AudioChannel(String key, boolean isSpeaker, BlockPos speakerPos) {
+            this.key = key;
+            this.isSpeaker = isSpeaker;
+            this.speakerPos = speakerPos;
+            if (nativeDecodersAvailable && manager != null) {
+                this.player = manager.createPlayer();
+                this.player.addListener(new AudioEventAdapter() {
+                    @Override
+                    public void onTrackException(AudioPlayer p, AudioTrack track, FriendlyException exception) {
+                        LOGGER.error("Playback exception for {} on {}", track.getIdentifier(), key, exception);
+                        statusText = "Stream error (check log)";
+                    }
+
+                    @Override
+                    public void onTrackEnd(AudioPlayer p, AudioTrack track, AudioTrackEndReason endReason) {
+                        if (endReason == AudioTrackEndReason.LOAD_FAILED) {
+                            statusText = "Stream failed (check log)";
+                        }
+                    }
+                });
+                this.audioThread = new Thread(this::nativeAudioLoop, "BeatCraft-Audio-" + key);
+                this.audioThread.setDaemon(true);
+                this.audioThread.start();
+            }
+        }
+
+        float effectiveGain() {
+            if (sync == null) return 0f;
+            PlayMode mode = PlayMode.values()[Math.clamp(sync.modeOrdinal(), 0, PlayMode.values().length - 1)];
+            if (isMuted(mode, speakerPos)) return 0f;
+            return masterVolume * spatialGain;
+        }
+
+        void updateOpenAlGain() {
+            if (alSource != 0) {
+                try {
+                    AL10.alSourcef(alSource, AL10.AL_GAIN, effectiveGain());
+                } catch (Throwable ignored) {}
+            }
+        }
+
+        void stop() {
+            activeVideoId = "";
+            playGeneration++;
+            statusText = "";
+            sync = null;
+            paused = false;
+            if (player != null) player.stopTrack();
+            Thread pj = pureJavaThread;
+            if (pj != null) pj.interrupt();
+            flushAudio();
+        }
+
+        void destroy() {
+            stop();
+            if (audioThread != null) audioThread.interrupt();
+            cleanupBackends();
+        }
+
+        void flushAudio() {
+            if (line != null) line.flush();
+            if (alSource != 0) {
+                try {
+                    AL10.alSourceStop(alSource);
+                    int queued = AL10.alGetSourcei(alSource, AL10.AL_BUFFERS_QUEUED);
+                    while (queued-- > 0) {
+                        AL10.alSourceUnqueueBuffers(alSource);
+                    }
+                    nextInitialBuffer = 0;
+                } catch (Throwable ignored) {}
+            }
+        }
+
+        void cleanupBackends() {
+            if (line != null) {
+                try { line.close(); } catch (Throwable ignored) {}
+                line = null;
+            }
+            if (alSource != 0) {
+                try {
+                    AL10.alSourceStop(alSource);
+                    AL10.alDeleteSources(alSource);
+                    if (alBuffers != null) AL10.alDeleteBuffers(alBuffers);
+                } catch (Throwable ignored) {}
+                alSource = 0;
+                alBuffers = null;
+            }
+        }
+
+        private boolean initOpenAl() {
+            if (alSource != 0) return true;
+            try {
+                int src = AL10.alGenSources();
+                if (src == 0 || AL10.alGetError() != AL10.AL_NO_ERROR) return false;
+                int[] bufs = new int[AL_BUFFER_COUNT];
+                AL10.alGenBuffers(bufs);
+                if (AL10.alGetError() != AL10.AL_NO_ERROR) {
+                    AL10.alDeleteSources(src);
+                    return false;
+                }
+                AL10.alSourcei(src, AL10.AL_SOURCE_RELATIVE, AL10.AL_TRUE);
+                AL10.alSource3f(src, AL10.AL_POSITION, 0f, 0f, 0f);
+                alSource = src;
+                alBuffers = bufs;
+                if (!backendLogged) {
+                    LOGGER.info("BeatCraft audio backend initialized: OpenAL (multi-channel)");
+                    backendLogged = true;
+                }
+                return true;
+            } catch (Throwable t) {
+                LOGGER.warn("OpenAL backend unavailable, falling back to Java Sound: {}", t.getMessage());
+                return false;
+            }
+        }
+
+        private void ensureLine(int sampleRate, int channels) throws LineUnavailableException {
+            if (line != null && line.isOpen()) {
+                AudioFormat cur = line.getFormat();
+                if ((int) cur.getSampleRate() == sampleRate && cur.getChannels() == channels) {
+                    return;
+                }
+                line.close();
+                line = null;
+            }
+            AudioFormat fmt = new AudioFormat(sampleRate, 16, channels, true, false);
+            DataLine.Info info = new DataLine.Info(SourceDataLine.class, fmt);
+            line = (SourceDataLine) AudioSystem.getLine(info);
+            line.open(fmt, 16384);
+            line.start();
+        }
+
+        private void writeOpenAl(byte[] pcm, int sampleRate, int channels) throws InterruptedException {
+            if (!initOpenAl()) {
+                openAlSupported = false;
+                return;
+            }
+            AL10.alSourcef(alSource, AL10.AL_GAIN, effectiveGain());
+
+            int processed = AL10.alGetSourcei(alSource, AL10.AL_BUFFERS_PROCESSED);
+            if (processed > 0) {
+                int buf = AL10.alSourceUnqueueBuffers(alSource);
+                fillAndQueue(buf, pcm, sampleRate, channels);
+                return;
+            }
+
+            if (nextInitialBuffer < AL_BUFFER_COUNT) {
+                fillAndQueue(alBuffers[nextInitialBuffer++], pcm, sampleRate, channels);
+                return;
+            }
+
+            while (running) {
+                Thread.sleep(5);
+                AL10.alSourcef(alSource, AL10.AL_GAIN, effectiveGain());
+                if (AL10.alGetSourcei(alSource, AL10.AL_BUFFERS_PROCESSED) > 0) {
+                    int buf = AL10.alSourceUnqueueBuffers(alSource);
+                    fillAndQueue(buf, pcm, sampleRate, channels);
+                    return;
+                }
+            }
+        }
+
+        private void fillAndQueue(int buf, byte[] pcm, int sampleRate, int channels) {
+            ByteBuffer direct = ByteBuffer.allocateDirect(pcm.length).order(ByteOrder.nativeOrder());
+            direct.put(pcm).flip();
+            int format = (channels == 1) ? AL10.AL_FORMAT_MONO16 : AL10.AL_FORMAT_STEREO16;
+            AL10.alBufferData(buf, format, direct, sampleRate);
+            AL10.alSourceQueueBuffers(alSource, buf);
+            if (AL10.alGetSourcei(alSource, AL10.AL_SOURCE_STATE) != AL10.AL_PLAYING) {
+                AL10.alSourcePlay(alSource);
+            }
+        }
+
+        void writePcm(byte[] data, int sampleRate, int channels) throws InterruptedException, LineUnavailableException {
+            if (openAlSupported) {
+                writeOpenAl(data, sampleRate, channels);
+                if (openAlSupported) return;
+            }
+            ensureLine(sampleRate, channels);
+            float gain = effectiveGain();
+            if (gain < 0.999f) {
+                byte[] scaled = new byte[data.length];
+                for (int i = 0; i + 1 < data.length; i += 2) {
+                    short sample = (short) ((data[i] & 0xFF) | (data[i + 1] << 8));
+                    int adj = Math.clamp((int) (sample * gain), Short.MIN_VALUE, Short.MAX_VALUE);
+                    scaled[i] = (byte) (adj & 0xFF);
+                    scaled[i + 1] = (byte) ((adj >> 8) & 0xFF);
+                }
+                line.write(scaled, 0, scaled.length);
+            } else {
+                line.write(data, 0, data.length);
+            }
+        }
+
+        private void nativeAudioLoop() {
+            while (running) {
+                try {
+                    if (player == null || player.getPlayingTrack() == null || player.isPaused()) {
+                        Thread.sleep(25);
+                        continue;
+                    }
+                    AudioFrame frame = player.provide();
+                    if (frame == null) {
+                        Thread.sleep(10);
+                        continue;
+                    }
+                    writePcm(frame.getData(), SAMPLE_RATE, 2);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                } catch (Throwable t) {
+                    LOGGER.error("Audio output error on {}", key, t);
+                    try { Thread.sleep(200); } catch (InterruptedException ignored) { break; }
+                }
+            }
+        }
+    }
 
     public static void init() {
         running = true;
@@ -119,45 +343,20 @@ public final class YouTubeAudioEngine {
                     new MWeb(), new TvHtml5Simply(), new AndroidVr(), new Ios(),
                     new WebEmbedded(), new Web(), new Music()
             ));
-            player = manager.createPlayer();
-            player.addListener(new AudioEventAdapter() {
-                @Override
-                public void onTrackException(AudioPlayer p, AudioTrack track, FriendlyException exception) {
-                    LOGGER.error("Playback exception for {}", track.getIdentifier(), exception);
-                    statusText = "Stream error (check log)";
-                }
-
-                @Override
-                public void onTrackEnd(AudioPlayer p, AudioTrack track, AudioTrackEndReason endReason) {
-                    if (endReason == AudioTrackEndReason.LOAD_FAILED) {
-                        statusText = "Stream failed (check log)";
-                    }
-                }
-            });
-
-            audioThread = new Thread(YouTubeAudioEngine::audioLoop, "BeatCraft-Audio");
-            audioThread.setDaemon(true);
-            audioThread.start();
         }
     }
 
     public static void stopPlayback() {
-        activeVideoId = "";
-        playGeneration++;
-        statusText = "";
         latestSync = null;
-        pureJavaPaused = false;
-        if (player != null) player.stopTrack();
-        Thread pj = pureJavaThread;
-        if (pj != null) pj.interrupt();
-        flushAudio();
+        for (AudioChannel ch : CHANNELS.values()) {
+            ch.destroy();
+        }
+        CHANNELS.clear();
     }
 
     public static void shutdown() {
         running = false;
-        if (audioThread != null) audioThread.interrupt();
         stopPlayback();
-        cleanupBackends();
         if (manager != null) manager.shutdown();
     }
 
@@ -165,11 +364,71 @@ public final class YouTubeAudioEngine {
 
     public static void setVolume(float v) {
         masterVolume = Math.clamp(v, 0f, 1f);
+        for (AudioChannel ch : CHANNELS.values()) {
+            ch.updateOpenAlGain();
+        }
     }
 
-    public static String getStatusText() { return statusText; }
+    private static String muteKey(PlayMode mode, BlockPos speakerPos) {
+        if (mode == PlayMode.SPEAKER) {
+            return "SPEAKER:" + speakerPos.getX() + "," + speakerPos.getY() + "," + speakerPos.getZ();
+        }
+        return "MODE:" + mode.name();
+    }
+
+    public static boolean isMuted(PlayMode mode, BlockPos speakerPos) {
+        return MUTED_SOURCES.contains(muteKey(mode, speakerPos));
+    }
+
+    public static void toggleMute(PlayMode mode, BlockPos speakerPos) {
+        String key = muteKey(mode, speakerPos);
+        if (!MUTED_SOURCES.remove(key)) {
+            MUTED_SOURCES.add(key);
+        }
+        for (AudioChannel ch : CHANNELS.values()) {
+            ch.updateOpenAlGain();
+        }
+    }
+
+    public static String getStatusText() {
+        AudioChannel main = CHANNELS.get(MAIN_CHANNEL_KEY);
+        if (main != null && !main.statusText.isEmpty()) return main.statusText;
+        for (AudioChannel ch : CHANNELS.values()) {
+            if (!ch.statusText.isEmpty()) return ch.statusText;
+        }
+        return "";
+    }
+
     public static SyncStatePayload getLatestSync() { return latestSync; }
+
+    public static int getActiveChannelCount() {
+        int count = 0;
+        for (AudioChannel ch : CHANNELS.values()) {
+            if (ch.sync != null && ch.sync.hasTrack() && !ch.paused) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    public static SyncStatePayload getPrimaryPlayingSync() {
+        AudioChannel main = CHANNELS.get(MAIN_CHANNEL_KEY);
+        if (main != null && main.sync != null && main.sync.hasTrack() && !main.paused) {
+            return main.sync;
+        }
+        AudioChannel bestSpeaker = null;
+        for (AudioChannel ch : CHANNELS.values()) {
+            if (ch.isSpeaker && ch.sync != null && ch.sync.hasTrack() && !ch.paused) {
+                if (bestSpeaker == null || ch.spatialGain > bestSpeaker.spatialGain) {
+                    bestSpeaker = ch;
+                }
+            }
+        }
+        return bestSpeaker != null ? bestSpeaker.sync : latestSync;
+    }
+
     public static SyncStatePayload getViewSync(PlayMode mode) { return viewSyncByMode.get(mode); }
+    public static SyncStatePayload getSpeakerViewSync(BlockPos pos) { return speakerViewSync.get(pos); }
     public static JamStatePayload getLatestJamState() { return latestJamState; }
     public static void setLatestJamState(JamStatePayload state) { latestJamState = state; }
     public static List<TrackInfo> getLastSearchResults() { return lastSearchResults; }
@@ -177,102 +436,128 @@ public final class YouTubeAudioEngine {
 
     public static void applySync(SyncStatePayload sync) {
         int idx = Math.clamp(sync.modeOrdinal(), 0, PlayMode.values().length - 1);
-        viewSyncByMode.put(PlayMode.values()[idx], sync);
+        PlayMode mode = PlayMode.values()[idx];
+        viewSyncByMode.put(mode, sync);
+        if (mode == PlayMode.SPEAKER) {
+            speakerViewSync.put(sync.speakerPos(), sync);
+        }
         if (!sync.forPlayback()) {
             return;
         }
-        latestSync = sync;
+
+        boolean isSpeaker = (mode == PlayMode.SPEAKER);
+        String channelKey = isSpeaker ? muteKey(PlayMode.SPEAKER, sync.speakerPos()) : MAIN_CHANNEL_KEY;
+
+        if (!isSpeaker) {
+            latestSync = sync;
+        } else if (latestSync == null || !latestSync.hasTrack()) {
+            latestSync = sync;
+        }
+
         if (!sync.hasTrack() || sync.currentTrack().videoId().isEmpty()) {
-            stopPlayback();
+            AudioChannel ch = CHANNELS.remove(channelKey);
+            if (ch != null) ch.destroy();
+            if (!isSpeaker) {
+                latestSync = getPrimaryPlayingSync();
+            }
             return;
+        }
+
+        AudioChannel ch = CHANNELS.computeIfAbsent(channelKey, k -> new AudioChannel(k, isSpeaker, sync.speakerPos()));
+        ch.sync = sync;
+        if (isSpeaker) {
+            updateChannelSpatialGain(ch, Minecraft.getInstance());
+        } else {
+            ch.spatialGain = 1.0f;
         }
 
         long elapsed = Math.max(0L, System.currentTimeMillis() - sync.serverEpochMs());
         long targetPos = sync.paused() ? sync.positionMs() : sync.positionMs() + elapsed;
 
         if (!nativeDecodersAvailable) {
-            pureJavaPaused = sync.paused();
+            ch.paused = sync.paused();
             if (sync.paused()) {
-                flushAudio();
+                ch.flushAudio();
             }
-            if (!sync.currentTrack().videoId().equals(activeVideoId)) {
-                startPureJavaTrack(sync.currentTrack().videoId(), targetPos);
+            if (!sync.currentTrack().videoId().equals(ch.activeVideoId)) {
+                startPureJavaTrack(ch, sync.currentTrack().videoId(), targetPos);
             }
             return;
         }
 
-        player.setPaused(sync.paused());
+        ch.paused = sync.paused();
+        ch.player.setPaused(sync.paused());
         if (sync.paused()) {
-            flushAudio();
+            ch.flushAudio();
         }
 
-        if (!sync.currentTrack().videoId().equals(activeVideoId)) {
-            activeVideoId = sync.currentTrack().videoId();
-            statusText = "Buffering...";
-            flushAudio();
+        if (!sync.currentTrack().videoId().equals(ch.activeVideoId)) {
+            ch.activeVideoId = sync.currentTrack().videoId();
+            ch.statusText = "Buffering...";
+            ch.flushAudio();
 
-            final String requestedId = activeVideoId;
+            final String requestedId = ch.activeVideoId;
             String url = "https://www.youtube.com/watch?v=" + requestedId;
             manager.loadItem(url, new AudioLoadResultHandler() {
                 @Override
                 public void trackLoaded(AudioTrack track) {
-                    if (!requestedId.equals(activeVideoId)) return;
+                    if (!requestedId.equals(ch.activeVideoId)) return;
                     if (targetPos > 1200 && track.isSeekable()) {
                         track.setPosition(targetPos);
                     }
-                    statusText = "";
-                    player.playTrack(track);
-                    LOGGER.info("Now playing on client: {}", track.getInfo().title);
+                    ch.statusText = "";
+                    ch.player.playTrack(track);
+                    LOGGER.info("Now playing on {}: {}", channelKey, track.getInfo().title);
                 }
                 @Override public void playlistLoaded(AudioPlaylist playlist) {}
                 @Override public void noMatches() {
-                    LOGGER.warn("No matches for videoId {}", requestedId);
-                    if (requestedId.equals(activeVideoId)) {
-                        statusText = "Stream unavailable";
-                        activeVideoId = "";
+                    if (requestedId.equals(ch.activeVideoId)) {
+                        ch.statusText = "Stream unavailable";
+                        ch.activeVideoId = "";
                     }
                 }
                 @Override public void loadFailed(FriendlyException exception) {
-                    LOGGER.error("Failed to load YouTube audio on client for {}", requestedId, exception);
-                    if (requestedId.equals(activeVideoId)) {
-                        statusText = "Load failed (check log)";
-                        activeVideoId = "";
+                    LOGGER.error("Failed to load YouTube audio on {} for {}", channelKey, requestedId, exception);
+                    if (requestedId.equals(ch.activeVideoId)) {
+                        ch.statusText = "Load failed (check log)";
+                        ch.activeVideoId = "";
                     }
                 }
             });
         } else {
-            AudioTrack current = player.getPlayingTrack();
+            AudioTrack current = ch.player.getPlayingTrack();
             if (current != null && current.isSeekable() && Math.abs(current.getPosition() - targetPos) > 1500L) {
                 current.setPosition(targetPos);
-                flushAudio();
+                ch.flushAudio();
             }
         }
     }
 
-    private static void startPureJavaTrack(String videoId, long initialTargetPosMs) {
-        activeVideoId = videoId;
-        final long gen = ++playGeneration;
-        statusText = "Buffering...";
-        flushAudio();
+    private static void startPureJavaTrack(AudioChannel ch, String videoId, long initialTargetPosMs) {
+        ch.activeVideoId = videoId;
+        final long gen = ++ch.playGeneration;
+        ch.statusText = "Buffering...";
+        ch.flushAudio();
 
-        Thread prev = pureJavaThread;
+        Thread prev = ch.pureJavaThread;
         if (prev != null) prev.interrupt();
 
-        Thread t = new Thread(() -> runPureJavaTrack(videoId, initialTargetPosMs, gen), "BeatCraft-PureJava-" + videoId);
+        Thread t = new Thread(() -> runPureJavaTrack(ch, videoId, initialTargetPosMs, gen),
+                "BeatCraft-PureJava-" + ch.key + "-" + videoId);
         t.setDaemon(true);
-        pureJavaThread = t;
+        ch.pureJavaThread = t;
         t.start();
     }
 
-    private static void runPureJavaTrack(String videoId, long initialTargetPosMs, long gen) {
+    private static void runPureJavaTrack(AudioChannel ch, String videoId, long initialTargetPosMs, long gen) {
         Path tempFile = null;
         try {
             List<StreamCandidate> candidates = resolvePureJavaStreamUrls(videoId);
-            LOGGER.info("Pure-Java resolved {} total stream candidates for {}", candidates.size(), videoId);
+            LOGGER.info("Pure-Java [{}] resolved {} stream candidates for {}", ch.key, candidates.size(), videoId);
             if (candidates.isEmpty()) {
-                if (gen == playGeneration) {
-                    statusText = "Stream unavailable";
-                    activeVideoId = "";
+                if (gen == ch.playGeneration) {
+                    ch.statusText = "Stream unavailable";
+                    ch.activeVideoId = "";
                 }
                 return;
             }
@@ -280,17 +565,17 @@ public final class YouTubeAudioEngine {
             tempFile = Files.createTempFile("beatcraft-" + videoId + "-", ".m4a");
             boolean downloaded = false;
             for (StreamCandidate cand : candidates) {
-                if (!running || gen != playGeneration) return;
-                if (downloadToFile(cand, tempFile, gen)) {
+                if (!running || gen != ch.playGeneration) return;
+                if (downloadToFile(cand, tempFile, ch, gen)) {
                     downloaded = true;
                     break;
                 }
             }
 
-            if (!downloaded || !running || gen != playGeneration) {
-                if (gen == playGeneration && running) {
-                    statusText = "Stream download failed";
-                    activeVideoId = "";
+            if (!downloaded || !running || gen != ch.playGeneration) {
+                if (gen == ch.playGeneration && running) {
+                    ch.statusText = "Stream download failed";
+                    ch.activeVideoId = "";
                 }
                 return;
             }
@@ -298,27 +583,27 @@ public final class YouTubeAudioEngine {
             try (AudioInputStream encoded = AudioSystem.getAudioInputStream(tempFile.toFile())) {
                 AudioFormat base = encoded.getFormat();
                 float sr = base.getSampleRate() > 0 ? base.getSampleRate() : 44100f;
-                int ch = base.getChannels() > 0 ? base.getChannels() : 2;
+                int channels = base.getChannels() > 0 ? base.getChannels() : 2;
                 AudioFormat[] targets = AudioSystem.getTargetFormats(AudioFormat.Encoding.PCM_SIGNED, base);
                 AudioFormat pcmFormat = (targets != null && targets.length > 0)
                         ? targets[0]
-                        : new AudioFormat(AudioFormat.Encoding.PCM_SIGNED, sr, 16, ch, ch * 2, sr, true);
+                        : new AudioFormat(AudioFormat.Encoding.PCM_SIGNED, sr, 16, channels, channels * 2, sr, true);
 
                 try (AudioInputStream pcmStream = AudioSystem.getAudioInputStream(pcmFormat, encoded)) {
-                    statusText = "";
+                    ch.statusText = "";
                     int sampleRate = Math.round(pcmFormat.getSampleRate() > 0 ? pcmFormat.getSampleRate() : sr);
-                    int outChannels = pcmFormat.getChannels() > 0 ? pcmFormat.getChannels() : ch;
+                    int outChannels = pcmFormat.getChannels() > 0 ? pcmFormat.getChannels() : channels;
                     boolean bigEndian = pcmFormat.isBigEndian();
-                    LOGGER.info("Pure-Java AAC playback started for {} ({} Hz, {} ch, bigEndian={})", videoId, sampleRate, outChannels, bigEndian);
+                    LOGGER.info("Pure-Java [{}] AAC playback started for {} ({} Hz, {} ch)", ch.key, videoId, sampleRate, outChannels);
 
                     byte[] buf = new byte[4096];
                     double decodedMs = 0.0;
                     int read;
-                    while (running && gen == playGeneration && (read = pcmStream.read(buf, 0, buf.length)) != -1) {
-                        while (running && gen == playGeneration && pureJavaPaused) {
+                    while (running && gen == ch.playGeneration && (read = pcmStream.read(buf, 0, buf.length)) != -1) {
+                        while (running && gen == ch.playGeneration && ch.paused) {
                             Thread.sleep(30);
                         }
-                        if (!running || gen != playGeneration) break;
+                        if (!running || gen != ch.playGeneration) break;
                         if (read <= 0) continue;
 
                         double chunkMs = (read / (outChannels * 2.0)) * 1000.0 / Math.max(1, sampleRate);
@@ -335,16 +620,16 @@ public final class YouTubeAudioEngine {
                                 chunk[i + 1] = tmp;
                             }
                         }
-                        writePcm(chunk, sampleRate, outChannels);
+                        ch.writePcm(chunk, sampleRate, outChannels);
                     }
                 }
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } catch (Throwable t) {
-            if (gen == playGeneration) {
-                LOGGER.error("Pure-Java playback error for {}", videoId, t);
-                statusText = "Audio error (check log)";
+            if (gen == ch.playGeneration) {
+                LOGGER.error("Pure-Java [{}] playback error for {}", ch.key, videoId, t);
+                ch.statusText = "Audio error (check log)";
             }
         } finally {
             if (tempFile != null) {
@@ -361,10 +646,8 @@ public final class YouTubeAudioEngine {
         Integer sts = null;
         try {
             playerUrl = fetchPlayerJsUrl(videoId);
-            LOGGER.info("Resolved playerUrl for {}: {}", videoId, playerUrl);
             if (playerUrl != null) {
                 sts = callRemoteGetSts(playerUrl);
-                LOGGER.info("Resolved sts for {}: {}", videoId, sts);
             }
         } catch (Exception e) {
             LOGGER.warn("Failed to fetch playerUrl/sts for {}: {}", videoId, e.getMessage());
@@ -378,7 +661,7 @@ public final class YouTubeAudioEngine {
             ctx.addProperty("osName", "Android");
             ctx.addProperty("osVersion", "13");
             String ua = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Mobile Safari/537.36";
-            collectStreamsFromPlayer("MWEB", videoId, ctx, ua, "https://m.youtube.com", playerUrl, sts, results);
+            collectStreamsFromPlayer("MWEB", videoId, ctx, ua, "https://m.youtube.com", playerUrl, sts, null, results);
         } catch (Exception e) {
             LOGGER.warn("MWEB player fetch failed: {}", e.getMessage());
         }
@@ -407,7 +690,7 @@ public final class YouTubeAudioEngine {
             ctx.addProperty("deviceMake", "Oculus");
             ctx.addProperty("deviceModel", "Quest 3");
             String ua = "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
-            collectStreamsFromPlayer("ANDROID_VR", videoId, ctx, ua, null, playerUrl, null, results);
+            collectStreamsFromPlayer("ANDROID_VR", videoId, ctx, ua, null, playerUrl, null, null, results);
         } catch (Exception e) {
             LOGGER.warn("ANDROID_VR player fetch failed: {}", e.getMessage());
         }
@@ -432,12 +715,6 @@ public final class YouTubeAudioEngine {
             }
         }
         return null;
-    }
-
-    private static void collectStreamsFromPlayer(String name, String videoId, JsonObject clientCtx, String userAgent,
-                                                 String origin, String playerUrl, Integer sts,
-                                                 List<StreamCandidate> out) throws Exception {
-        collectStreamsFromPlayer(name, videoId, clientCtx, userAgent, origin, playerUrl, sts, null, out);
     }
 
     private static void collectStreamsFromPlayer(String name, String videoId, JsonObject clientCtx, String userAgent,
@@ -468,19 +745,10 @@ public final class YouTubeAudioEngine {
         HttpRequest req = reqBuilder.POST(HttpRequest.BodyPublishers.ofString(root.toString())).build();
 
         HttpResponse<String> resp = HTTP.send(req, HttpResponse.BodyHandlers.ofString());
-        if (resp.statusCode() != 200) {
-            LOGGER.warn("InnerTube player HTTP {} for {}", resp.statusCode(), name);
-            return;
-        }
+        if (resp.statusCode() != 200) return;
 
         JsonObject json = JsonParser.parseString(resp.body()).getAsJsonObject();
-        if (!json.has("streamingData")) {
-            String status = json.has("playabilityStatus") && json.getAsJsonObject("playabilityStatus").has("status")
-                    ? json.getAsJsonObject("playabilityStatus").get("status").getAsString()
-                    : "UNKNOWN";
-            LOGGER.warn("InnerTube {} missing streamingData (playability={})", name, status);
-            return;
-        }
+        if (!json.has("streamingData")) return;
         JsonObject streaming = json.getAsJsonObject("streamingData");
 
         List<JsonObject> mp4Audio = new ArrayList<>();
@@ -513,15 +781,12 @@ public final class YouTubeAudioEngine {
         ordered.addAll(mp4Audio);
         ordered.addAll(mp4Muxed);
 
-        int added = 0;
         for (JsonObject f : ordered) {
             String resolved = resolveFormatUrl(f, playerUrl);
             if (resolved != null && !resolved.isEmpty()) {
                 out.add(new StreamCandidate(name, resolved, userAgent, origin));
-                added++;
             }
         }
-        LOGGER.info("InnerTube {} yielded {} candidates", name, added);
     }
 
     private static String resolveFormatUrl(JsonObject f, String playerUrl) {
@@ -569,8 +834,6 @@ public final class YouTubeAudioEngine {
                 if (obj.has("sts")) {
                     return Integer.parseInt(obj.get("sts").getAsString());
                 }
-            } else {
-                LOGGER.warn("Remote cipher /get_sts HTTP {}: {}", resp.statusCode(), resp.body());
             }
         } catch (Exception e) {
             LOGGER.warn("Remote cipher /get_sts failed: {}", e.getMessage());
@@ -597,8 +860,6 @@ public final class YouTubeAudioEngine {
                 if (obj.has("resolved_url")) {
                     return obj.get("resolved_url").getAsString();
                 }
-            } else {
-                LOGGER.warn("Remote cipher HTTP {}: {}", resp.statusCode(), resp.body());
             }
         } catch (Exception e) {
             LOGGER.warn("Remote cipher resolve_url failed: {}", e.getMessage());
@@ -606,7 +867,7 @@ public final class YouTubeAudioEngine {
         return null;
     }
 
-    private static boolean downloadToFile(StreamCandidate cand, Path dest, long gen) {
+    private static boolean downloadToFile(StreamCandidate cand, Path dest, AudioChannel ch, long gen) {
         try {
             HttpRequest.Builder reqBuilder = HttpRequest.newBuilder(URI.create(cand.url()))
                     .header("User-Agent", cand.userAgent())
@@ -616,203 +877,61 @@ public final class YouTubeAudioEngine {
             }
             HttpResponse<InputStream> resp = HTTP.send(reqBuilder.GET().build(), HttpResponse.BodyHandlers.ofInputStream());
             if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
-                LOGGER.warn("Stream HTTP {} ({}) for {}", resp.statusCode(), cand.clientName(),
-                        cand.url().substring(0, Math.min(60, cand.url().length())));
                 return false;
             }
             try (InputStream in = resp.body()) {
-                if (gen != playGeneration) return false;
+                if (gen != ch.playGeneration) return false;
                 Files.copy(in, dest, StandardCopyOption.REPLACE_EXISTING);
             }
-            LOGGER.info("Downloaded {} bytes via {} for playback", Files.size(dest), cand.clientName());
             return Files.size(dest) > 1024;
         } catch (Exception e) {
-            LOGGER.warn("Stream download failed ({}): {}", cand.clientName(), e.getMessage());
             return false;
         }
+    }
+
+    private static void updateChannelSpatialGain(AudioChannel ch, Minecraft mc) {
+        if (!ch.isSpeaker || mc.player == null) {
+            ch.spatialGain = 1.0f;
+            return;
+        }
+        BlockPos pos = ch.speakerPos;
+        double dist = Math.sqrt(mc.player.distanceToSqr(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5));
+        ch.spatialGain = (float) Math.clamp(1.0 - (dist / 28.0), 0.0, 1.0);
     }
 
     public static void tickClient() {
         Minecraft mc = Minecraft.getInstance();
-        SyncStatePayload sync = latestSync;
-        boolean shouldMuteVanilla = sync != null && sync.hasTrack() && !sync.paused();
+        boolean anyUnmutedPlaying = false;
 
-        if (shouldMuteVanilla) {
+        var it = CHANNELS.entrySet().iterator();
+        while (it.hasNext()) {
+            AudioChannel ch = it.next().getValue();
+            if (ch.isSpeaker) {
+                if (mc.player == null || mc.level == null) {
+                    ch.destroy();
+                    it.remove();
+                    continue;
+                }
+                double distSq = mc.player.distanceToSqr(ch.speakerPos.getX() + 0.5, ch.speakerPos.getY() + 0.5, ch.speakerPos.getZ() + 0.5);
+                if (distSq > 32.0 * 32.0) {
+                    ch.destroy();
+                    it.remove();
+                    continue;
+                }
+                updateChannelSpatialGain(ch, mc);
+            } else {
+                ch.spatialGain = 1.0f;
+            }
+
+            ch.updateOpenAlGain();
+            if (ch.sync != null && ch.sync.hasTrack() && !ch.paused && ch.effectiveGain() > 0.001f) {
+                anyUnmutedPlaying = true;
+            }
+        }
+
+        if (anyUnmutedPlaying) {
             mc.getMusicManager().stopPlaying();
             mc.getSoundManager().stop(null, SoundSource.MUSIC);
-        }
-
-        if (!shouldMuteVanilla) {
-            spatialGain = 1.0f;
-            return;
-        }
-
-        if (sync.modeOrdinal() == PlayMode.SPEAKER.ordinal() && mc.player != null) {
-            BlockPos pos = sync.speakerPos();
-            double dist = Math.sqrt(mc.player.distanceToSqr(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5));
-            spatialGain = (float) Math.clamp(1.0 - (dist / 28.0), 0.0, 1.0);
-        } else {
-            spatialGain = 1.0f;
-        }
-    }
-
-    private static void flushAudio() {
-        if (line != null) line.flush();
-        if (alSource != 0) {
-            try {
-                AL10.alSourceStop(alSource);
-                int queued = AL10.alGetSourcei(alSource, AL10.AL_BUFFERS_QUEUED);
-                while (queued-- > 0) {
-                    AL10.alSourceUnqueueBuffers(alSource);
-                }
-                nextInitialBuffer = 0;
-            } catch (Throwable ignored) {}
-        }
-    }
-
-    private static void cleanupBackends() {
-        if (line != null) {
-            try { line.close(); } catch (Throwable ignored) {}
-            line = null;
-        }
-        if (alSource != 0) {
-            try {
-                AL10.alSourceStop(alSource);
-                AL10.alDeleteSources(alSource);
-                if (alBuffers != null) AL10.alDeleteBuffers(alBuffers);
-            } catch (Throwable ignored) {}
-            alSource = 0;
-            alBuffers = null;
-        }
-    }
-
-    private static boolean initOpenAl() {
-        if (alSource != 0) return true;
-        try {
-            int src = AL10.alGenSources();
-            if (src == 0 || AL10.alGetError() != AL10.AL_NO_ERROR) return false;
-            int[] bufs = new int[AL_BUFFER_COUNT];
-            AL10.alGenBuffers(bufs);
-            if (AL10.alGetError() != AL10.AL_NO_ERROR) {
-                AL10.alDeleteSources(src);
-                return false;
-            }
-            AL10.alSourcei(src, AL10.AL_SOURCE_RELATIVE, AL10.AL_TRUE);
-            AL10.alSource3f(src, AL10.AL_POSITION, 0f, 0f, 0f);
-            alSource = src;
-            alBuffers = bufs;
-            if (!backendLogged) {
-                LOGGER.info("BeatCraft audio backend initialized: OpenAL");
-                backendLogged = true;
-            }
-            return true;
-        } catch (Throwable t) {
-            LOGGER.warn("OpenAL backend unavailable, falling back to Java Sound: {}", t.getMessage());
-            return false;
-        }
-    }
-
-    private static void ensureLine(int sampleRate, int channels) throws LineUnavailableException {
-        if (line != null && line.isOpen()) {
-            AudioFormat cur = line.getFormat();
-            if ((int) cur.getSampleRate() == sampleRate && cur.getChannels() == channels) {
-                return;
-            }
-            line.close();
-            line = null;
-        }
-        AudioFormat fmt = new AudioFormat(sampleRate, 16, channels, true, false);
-        DataLine.Info info = new DataLine.Info(SourceDataLine.class, fmt);
-        line = (SourceDataLine) AudioSystem.getLine(info);
-        line.open(fmt, 16384);
-        line.start();
-        if (!backendLogged) {
-            LOGGER.info("BeatCraft audio backend initialized: Java Sound SourceDataLine");
-            backendLogged = true;
-        }
-    }
-
-    private static void writeOpenAl(byte[] pcm, int sampleRate, int channels) throws InterruptedException {
-        if (!initOpenAl()) {
-            useOpenAl = false;
-            return;
-        }
-        AL10.alSourcef(alSource, AL10.AL_GAIN, masterVolume * spatialGain);
-
-        int processed = AL10.alGetSourcei(alSource, AL10.AL_BUFFERS_PROCESSED);
-        if (processed > 0) {
-            int buf = AL10.alSourceUnqueueBuffers(alSource);
-            fillAndQueue(buf, pcm, sampleRate, channels);
-            return;
-        }
-
-        if (nextInitialBuffer < AL_BUFFER_COUNT) {
-            fillAndQueue(alBuffers[nextInitialBuffer++], pcm, sampleRate, channels);
-            return;
-        }
-
-        while (running) {
-            Thread.sleep(5);
-            if (AL10.alGetSourcei(alSource, AL10.AL_BUFFERS_PROCESSED) > 0) {
-                int buf = AL10.alSourceUnqueueBuffers(alSource);
-                fillAndQueue(buf, pcm, sampleRate, channels);
-                return;
-            }
-        }
-    }
-
-    private static void fillAndQueue(int buf, byte[] pcm, int sampleRate, int channels) {
-        ByteBuffer direct = ByteBuffer.allocateDirect(pcm.length).order(ByteOrder.nativeOrder());
-        direct.put(pcm).flip();
-        int format = (channels == 1) ? AL10.AL_FORMAT_MONO16 : AL10.AL_FORMAT_STEREO16;
-        AL10.alBufferData(buf, format, direct, sampleRate);
-        AL10.alSourceQueueBuffers(alSource, buf);
-        if (AL10.alGetSourcei(alSource, AL10.AL_SOURCE_STATE) != AL10.AL_PLAYING) {
-            AL10.alSourcePlay(alSource);
-        }
-    }
-
-    private static void writePcm(byte[] data, int sampleRate, int channels) throws InterruptedException, LineUnavailableException {
-        if (useOpenAl) {
-            writeOpenAl(data, sampleRate, channels);
-            if (useOpenAl) return;
-        }
-        ensureLine(sampleRate, channels);
-        float gain = masterVolume * spatialGain;
-        if (gain < 0.999f) {
-            byte[] scaled = new byte[data.length];
-            for (int i = 0; i + 1 < data.length; i += 2) {
-                short sample = (short) ((data[i] & 0xFF) | (data[i + 1] << 8));
-                int adj = Math.clamp((int) (sample * gain), Short.MIN_VALUE, Short.MAX_VALUE);
-                scaled[i] = (byte) (adj & 0xFF);
-                scaled[i + 1] = (byte) ((adj >> 8) & 0xFF);
-            }
-            line.write(scaled, 0, scaled.length);
-        } else {
-            line.write(data, 0, data.length);
-        }
-    }
-
-    private static void audioLoop() {
-        while (running) {
-            try {
-                if (player == null || player.getPlayingTrack() == null || player.isPaused()) {
-                    Thread.sleep(25);
-                    continue;
-                }
-                AudioFrame frame = player.provide();
-                if (frame == null) {
-                    Thread.sleep(10);
-                    continue;
-                }
-                writePcm(frame.getData(), SAMPLE_RATE, 2);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                break;
-            } catch (Throwable t) {
-                LOGGER.error("Audio output error", t);
-                try { Thread.sleep(200); } catch (InterruptedException ignored) { break; }
-            }
         }
     }
 }

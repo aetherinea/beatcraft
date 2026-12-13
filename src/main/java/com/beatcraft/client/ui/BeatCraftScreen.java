@@ -21,6 +21,7 @@ public class BeatCraftScreen extends Screen {
 
     private PlayMode selectedMode;
     private EditBox searchBox;
+    private Button muteButton;
     private float tabSliderX = 0f;
     private boolean draggingVolume = false;
     private long lastFrameMs = Util.getMillis();
@@ -64,13 +65,17 @@ public class BeatCraftScreen extends Screen {
 
         int ctrlY = panelY + panelH - 30;
         addRenderableWidget(Button.builder(Component.literal("Play/Pause"), b -> sendControl(ControlAction.PLAY_PAUSE, selectedMode, -1))
-                .bounds(panelX + 14, ctrlY, 68, 20).build());
+                .bounds(panelX + 14, ctrlY, 62, 20).build());
         addRenderableWidget(Button.builder(Component.literal("Skip"), b -> sendControl(ControlAction.SKIP, selectedMode, -1))
-                .bounds(panelX + 86, ctrlY, 44, 20).build());
+                .bounds(panelX + 79, ctrlY, 36, 20).build());
         addRenderableWidget(Button.builder(Component.literal("Loop"), b -> sendControl(ControlAction.LOOP, selectedMode, -1))
-                .bounds(panelX + 134, ctrlY, 44, 20).build());
+                .bounds(panelX + 118, ctrlY, 36, 20).build());
         addRenderableWidget(Button.builder(Component.literal("Clear"), b -> sendControl(ControlAction.CLEAR, selectedMode, -1))
-                .bounds(panelX + 182, ctrlY, 44, 20).build());
+                .bounds(panelX + 157, ctrlY, 38, 20).build());
+        muteButton = addRenderableWidget(Button.builder(Component.literal(YouTubeAudioEngine.isMuted(selectedMode, BlockPos.ZERO) ? "Unmute" : "Mute"), b -> {
+            YouTubeAudioEngine.toggleMute(selectedMode, BlockPos.ZERO);
+            b.setMessage(Component.literal(YouTubeAudioEngine.isMuted(selectedMode, BlockPos.ZERO) ? "Unmute" : "Mute"));
+        }).bounds(panelX + 198, ctrlY, 44, 20).build());
 
         // Request initial sync without interrupting active playback
         sendControl(ControlAction.REQUEST_SYNC, selectedMode, -1);
@@ -79,6 +84,9 @@ public class BeatCraftScreen extends Screen {
 
     private void switchTab(PlayMode mode) {
         selectedMode = mode;
+        if (muteButton != null) {
+            muteButton.setMessage(Component.literal(YouTubeAudioEngine.isMuted(selectedMode, BlockPos.ZERO) ? "Unmute" : "Mute"));
+        }
         YouTubeAudioEngine.setSearchResults(List.of());
         sendControl(ControlAction.REQUEST_SYNC, mode, -1);
         if (mode == PlayMode.JAM) {
@@ -159,9 +167,9 @@ public class BeatCraftScreen extends Screen {
             gfx.fill(bx, npY + 15 - bh, bx + 2, npY + 15, 0xFF6B7CFF);
         }
 
-        int volX = panelX + 244;
+        int volX = panelX + 248;
         int volY = panelY + panelH - 22;
-        int volW = 98;
+        int volW = 96;
         gfx.fill(volX, volY, volX + volW, volY + 4, 0xFF2B324A);
         int fillW = (int) (volW * YouTubeAudioEngine.getVolume());
         gfx.fill(volX, volY, volX + fillW, volY + 4, 0xFF6B7CFF);
@@ -304,10 +312,10 @@ public class BeatCraftScreen extends Screen {
                 if (handleQueueClick(YouTubeAudioEngine.getViewSync(selectedMode), listY, mouseX, mouseY)) return true;
             }
 
-            int volX = panelX + 244, volY = panelY + panelH - 26;
+            int volX = panelX + 248, volY = panelY + panelH - 26;
             if (mouseX >= volX && mouseX <= volX + 98 && mouseY >= volY && mouseY <= volY + 14) {
                 draggingVolume = true;
-                YouTubeAudioEngine.setVolume((float) (mouseX - volX) / 98f);
+                YouTubeAudioEngine.setVolume((float) (mouseX - volX) / 96f);
                 return true;
             }
         }
@@ -336,7 +344,7 @@ public class BeatCraftScreen extends Screen {
     @Override
     public boolean mouseDragged(MouseButtonEvent event, double dx, double dy) {
         if (draggingVolume && event.button() == InputConstants.MOUSE_BUTTON_LEFT) {
-            int volX = panelX + 244;
+            int volX = panelX + 248;
             YouTubeAudioEngine.setVolume((float) (event.x() - volX) / 98f);
             return true;
         }

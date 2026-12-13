@@ -10,7 +10,7 @@ public final class NowPlayingHud {
     private NowPlayingHud() {}
 
     public static void render(GuiGraphicsExtractor gfx, float delta) {
-        SyncStatePayload sync = YouTubeAudioEngine.getLatestSync();
+        SyncStatePayload sync = YouTubeAudioEngine.getPrimaryPlayingSync();
         if (sync == null || !sync.hasTrack() || sync.paused()) return;
 
         Minecraft mc = Minecraft.getInstance();
@@ -26,7 +26,8 @@ public final class NowPlayingHud {
             gfx.fill(x + 6 + b * 3, y + 16 - bh, x + 8 + b * 3, y + 16, 0xFF6B7CFF);
         }
 
-        String title = sync.currentTrack().title();
+        int activeCount = YouTubeAudioEngine.getActiveChannelCount();
+        String title = sync.currentTrack().title() + (activeCount > 1 ? " (+" + (activeCount - 1) + ")" : "");
         int maxPx = w - 28;
         if (mc.font.width(title) > maxPx) {
             title = mc.font.plainSubstrByWidth(title, maxPx - mc.font.width("...")) + "...";
