@@ -35,7 +35,7 @@ public class BeatCraftClient implements ClientModInitializer {
         ));
 
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) ->
-                ClientPlayNetworking.send(new ClientHelloPayload("0.19.0"))
+                ClientPlayNetworking.send(new ClientHelloPayload("0.21.0"))
         );
 
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) ->
@@ -56,6 +56,10 @@ public class BeatCraftClient implements ClientModInitializer {
 
         ClientPlayNetworking.registerGlobalReceiver(SearchResultsPayload.TYPE, (payload, context) ->
                 context.client().execute(() -> YouTubeAudioEngine.setSearchResults(payload.results()))
+        );
+
+        ClientPlayNetworking.registerGlobalReceiver(PlaylistListPayload.TYPE, (payload, context) ->
+                context.client().execute(() -> YouTubeAudioEngine.setLatestPlaylists(payload.playlists()))
         );
 
         ClientPlayNetworking.registerGlobalReceiver(OpenMenuPayload.TYPE, (payload, context) ->

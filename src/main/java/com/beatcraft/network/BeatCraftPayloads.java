@@ -20,11 +20,23 @@ public final class BeatCraftPayloads {
     }
 
     public enum ControlAction {
-        PLAY_PAUSE, SKIP, LOOP, CLEAR, JOIN_GLOBAL, LEAVE_GLOBAL, REMOVE_AT, MOVE_TOP, REQUEST_SYNC
+        PLAY_PAUSE, SKIP, LOOP, CLEAR, JOIN_GLOBAL, LEAVE_GLOBAL, REMOVE_AT, MOVE_TOP, REQUEST_SYNC, PLAY_AT
     }
 
     public enum JamAction {
         CREATE, LEAVE, REQUEST_JOIN, ACCEPT_REQUEST, DENY_REQUEST, REQUEST_LIST
+    }
+
+    public enum PlaylistAction {
+        REQUEST_LIST, SAVE_CURRENT, PLAY, ENQUEUE, DELETE
+    }
+
+    public record PlaylistSummary(String name, int trackCount) {
+        public static final StreamCodec<RegistryFriendlyByteBuf, PlaylistSummary> CODEC = StreamCodec.composite(
+                ByteBufCodecs.stringUtf8(48), PlaylistSummary::name,
+                ByteBufCodecs.VAR_INT, PlaylistSummary::trackCount,
+                PlaylistSummary::new
+        );
     }
 
     public record TrackInfo(String videoId, String title, String author, long durationMs) {
@@ -236,6 +248,27 @@ public final class BeatCraftPayloads {
         @Override public Type<? extends CustomPacketPayload> type() { return TYPE; }
     }
 
+    public record PlaylistActionPayload(int actionOrdinal, int targetModeOrdinal, BlockPos speakerPos, String playlistName) implements CustomPacketPayload {
+        public static final Type<PlaylistActionPayload> TYPE = new Type<>(Identifier.fromNamespaceAndPath("beatcraft", "playlist_action"));
+        public static final StreamCodec<RegistryFriendlyByteBuf, PlaylistActionPayload> CODEC = StreamCodec.composite(
+                ByteBufCodecs.VAR_INT, PlaylistActionPayload::actionOrdinal,
+                ByteBufCodecs.VAR_INT, PlaylistActionPayload::targetModeOrdinal,
+                BlockPos.STREAM_CODEC, PlaylistActionPayload::speakerPos,
+                ByteBufCodecs.stringUtf8(48), PlaylistActionPayload::playlistName,
+                PlaylistActionPayload::new
+        );
+        @Override public Type<? extends CustomPacketPayload> type() { return TYPE; }
+    }
+
+    public record PlaylistListPayload(List<PlaylistSummary> playlists) implements CustomPacketPayload {
+        public static final Type<PlaylistListPayload> TYPE = new Type<>(Identifier.fromNamespaceAndPath("beatcraft", "playlist_list"));
+        public static final StreamCodec<RegistryFriendlyByteBuf, PlaylistListPayload> CODEC = StreamCodec.composite(
+                PlaylistSummary.CODEC.apply(ByteBufCodecs.list(32)), PlaylistListPayload::playlists,
+                PlaylistListPayload::new
+        );
+        @Override public Type<? extends CustomPacketPayload> type() { return TYPE; }
+    }
+
     public record OpenMenuPayload(int modeOrdinal, BlockPos speakerPos) implements CustomPacketPayload {
         public static final Type<OpenMenuPayload> TYPE = new Type<>(Identifier.fromNamespaceAndPath("beatcraft", "open_menu"));
         public static final StreamCodec<RegistryFriendlyByteBuf, OpenMenuPayload> CODEC = StreamCodec.composite(
@@ -251,10 +284,12 @@ public final class BeatCraftPayloads {
         PayloadTypeRegistry.serverboundPlay().register(SearchRequestPayload.TYPE, SearchRequestPayload.CODEC);
         PayloadTypeRegistry.serverboundPlay().register(ControlActionPayload.TYPE, ControlActionPayload.CODEC);
         PayloadTypeRegistry.serverboundPlay().register(JamActionPayload.TYPE, JamActionPayload.CODEC);
+        PayloadTypeRegistry.serverboundPlay().register(PlaylistActionPayload.TYPE, PlaylistActionPayload.CODEC);
 
         PayloadTypeRegistry.clientboundPlay().register(SyncStatePayload.TYPE, SyncStatePayload.CODEC);
         PayloadTypeRegistry.clientboundPlay().register(JamStatePayload.TYPE, JamStatePayload.CODEC);
         PayloadTypeRegistry.clientboundPlay().register(SearchResultsPayload.TYPE, SearchResultsPayload.CODEC);
         PayloadTypeRegistry.clientboundPlay().register(OpenMenuPayload.TYPE, OpenMenuPayload.CODEC);
+        PayloadTypeRegistry.clientboundPlay().register(PlaylistListPayload.TYPE, PlaylistListPayload.CODEC);
     }
 }

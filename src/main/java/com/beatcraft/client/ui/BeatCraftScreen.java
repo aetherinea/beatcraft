@@ -20,11 +20,14 @@ public class BeatCraftScreen extends Screen {
     private static final UUID ZERO_UUID = new UUID(0L, 0L);
 
     private PlayMode selectedMode;
+    private boolean viewingPlaylists = false;
     private EditBox searchBox;
     private Button muteButton;
     private Button globalButton;
+    private Button playlistsButton;
     private Button searchButton, playPauseButton, skipButton, loopButton, clearButton;
     private float tabSliderX = 0f;
+    private float tabSliderW = 58f;
     private boolean draggingVolume = false;
     private long lastFrameMs = Util.getMillis();
 
@@ -41,15 +44,23 @@ public class BeatCraftScreen extends Screen {
         panelX = (this.width - panelW) / 2;
         panelY = (this.height - panelH) / 2;
         YouTubeAudioEngine.setSearchResults(List.of());
-        tabSliderX = panelX + 14 + selectedMode.ordinal() * 82f;
+        tabSliderX = getTabX(selectedMode, viewingPlaylists);
+        tabSliderW = getTabW(selectedMode, viewingPlaylists);
 
-        // 3 Tabs: Personal, Global, Jam (NO Speaker tab here!)
+        // Top Tabs: Personal, Global, Jam, Playlists
         addRenderableWidget(Button.builder(Component.literal("Personal"), b -> switchTab(PlayMode.PERSONAL))
-                .bounds(panelX + 14, panelY + 14, 78, 18).build());
+                .bounds(panelX + 14, panelY + 14, 58, 18).build());
         addRenderableWidget(Button.builder(Component.literal("Global"), b -> switchTab(PlayMode.GLOBAL))
-                .bounds(panelX + 96, panelY + 14, 78, 18).build());
+                .bounds(panelX + 75, panelY + 14, 50, 18).build());
         addRenderableWidget(Button.builder(Component.literal("Jam"), b -> switchTab(PlayMode.JAM))
-                .bounds(panelX + 178, panelY + 14, 78, 18).build());
+                .bounds(panelX + 128, panelY + 14, 40, 18).build());
+        playlistsButton = addRenderableWidget(Button.builder(Component.literal("Playlists"), b -> {
+            viewingPlaylists = !viewingPlaylists;
+            YouTubeAudioEngine.setSearchResults(List.of());
+            if (viewingPlaylists) {
+                ClientPlayNetworking.send(new PlaylistActionPayload(PlaylistAction.REQUEST_LIST.ordinal(), selectedMode.ordinal(), BlockPos.ZERO, ""));
+            }
+        }).bounds(panelX + 171, panelY + 14, 62, 18).build());
 
         // Tune In / Leave button on right for Global
         globalButton = addRenderableWidget(Button.builder(
@@ -84,10 +95,32 @@ public class BeatCraftScreen extends Screen {
         // Request initial sync without interrupting active playback
         sendControl(ControlAction.REQUEST_SYNC, selectedMode, -1);
         ClientPlayNetworking.send(new JamActionPayload(JamAction.REQUEST_LIST.ordinal(), ZERO_UUID, ""));
+        ClientPlayNetworking.send(new PlaylistActionPayload(PlaylistAction.REQUEST_LIST.ordinal(), selectedMode.ordinal(), BlockPos.ZERO, ""));
+    }
+
+    private float getTabX(PlayMode mode, boolean playlists) {
+        if (playlists) return panelX + 171f;
+        return switch (mode) {
+            case PERSONAL -> panelX + 14f;
+            case GLOBAL -> panelX + 75f;
+            case JAM -> panelX + 128f;
+            default -> panelX + 14f;
+        };
+    }
+
+    private float getTabW(PlayMode mode, boolean playlists) {
+        if (playlists) return 62f;
+        return switch (mode) {
+            case PERSONAL -> 58f;
+            case GLOBAL -> 50f;
+            case JAM -> 40f;
+            default -> 58f;
+        };
     }
 
     private void switchTab(PlayMode mode) {
         selectedMode = mode;
+        viewingPlaylists = false;
         if (muteButton != null) {
             muteButton.setMessage(Component.literal(YouTubeAudioEngine.isMuted(selectedMode, BlockPos.ZERO) ? "Unmute" : "Mute"));
         }
@@ -101,6 +134,7 @@ public class BeatCraftScreen extends Screen {
     private void sendSearch() {
         String q = searchBox.getValue().trim();
         if (!q.isEmpty()) {
+            viewingPlaylists = false;
             ClientPlayNetworking.send(new SearchRequestPayload(q, false, false, selectedMode.ordinal(), BlockPos.ZERO));
         }
     }
@@ -123,20 +157,23 @@ public class BeatCraftScreen extends Screen {
         float dtSec = Math.min(0.1f, Math.max(0.001f, (nowMs - lastFrameMs) / 1000f));
         lastFrameMs = nowMs;
 
-        float targetTabX = panelX + 14 + selectedMode.ordinal() * 82f;
-        tabSliderX += (targetTabX - tabSliderX) * (1f - (float) Math.exp(-14.0 * dtSec));
+        float targetTabX = getTabX(selectedMode, viewingPlaylists);
+        float targetTabW = getTabW(selectedMode, viewingPlaylists);
+        float lerp = 1f - (float) Math.exp(-14.0 * dtSec);
+        tabSliderX += (targetTabX - tabSliderX) * lerp;
+        tabSliderW += (targetTabW - tabSliderW) * lerp;
         float eqPhase = (nowMs % 6283L) * 0.006f;
 
         gfx.fill(panelX - 1, panelY - 1, panelX + panelW + 1, panelY + panelH + 1, 0xFF3E4668);
         gfx.fill(panelX, panelY, panelX + panelW, panelY + panelH, 0xEA131622);
-        gfx.fill((int) tabSliderX, panelY + 33, (int) tabSliderX + 78, panelY + 35, 0xFF6B7CFF);
+        gfx.fill((int) tabSliderX, panelY + 33, (int) (tabSliderX + tabSliderW), panelY + 35, 0xFF6B7CFF);
 
         List<TrackInfo> results = YouTubeAudioEngine.getLastSearchResults();
         SyncStatePayload tabSync = YouTubeAudioEngine.getViewSync(selectedMode);
         SyncStatePayload activeSync = YouTubeAudioEngine.getMainSync();
         JamStatePayload jam = YouTubeAudioEngine.getLatestJamState();
         boolean controlsEnabled = !(selectedMode == PlayMode.JAM && (jam == null || !jam.inSession()));
-        if (searchButton != null) searchButton.active = controlsEnabled;
+        if (searchButton != null) searchButton.active = controlsEnabled || viewingPlaylists;
         if (playPauseButton != null) playPauseButton.active = controlsEnabled;
         if (skipButton != null) skipButton.active = controlsEnabled;
         if (loopButton != null) loopButton.active = controlsEnabled;
@@ -158,6 +195,8 @@ public class BeatCraftScreen extends Screen {
                 gfx.text(this.font, "+Q", panelX + panelW - 37, rowY + 4, 0xFFD5DCFF);
                 rowY += 19;
             }
+        } else if (viewingPlaylists) {
+            renderPlaylistsBody(gfx, listY);
         } else if (selectedMode == PlayMode.JAM) {
             renderJamBody(gfx, jam, tabSync, listY);
         } else {
@@ -194,6 +233,32 @@ public class BeatCraftScreen extends Screen {
         gfx.text(this.font, "Vol " + (int) (YouTubeAudioEngine.getVolume() * 100) + "%", volX, volY - 11, 0xFF9AA5CE);
 
         super.extractRenderState(gfx, mouseX, mouseY, delta);
+    }
+
+    private void renderPlaylistsBody(GuiGraphicsExtractor gfx, int listY) {
+        gfx.text(this.font, "Playlists (Target: " + selectedMode.name() + ")", panelX + 14, listY, 0xFF9AA5CE);
+        gfx.fill(panelX + 14, listY + 12, panelX + 124, listY + 29, 0xFF2E6B4F);
+        gfx.text(this.font, "+ Save Queue", panelX + 24, listY + 16, 0xFFFFFFFF);
+        gfx.text(this.font, "Type name in box above", panelX + 132, listY + 16, 0xFF6B7394);
+
+        List<PlaylistSummary> playlists = YouTubeAudioEngine.getLatestPlaylists();
+        int rowY = listY + 32;
+        if (playlists.isEmpty()) {
+            gfx.text(this.font, "No saved playlists yet. Save your current queue!", panelX + 18, rowY + 6, 0xFF6B7394);
+            return;
+        }
+        for (int i = 0; i < Math.min(4, playlists.size()); i++) {
+            PlaylistSummary p = playlists.get(i);
+            gfx.fill(panelX + 14, rowY, panelX + panelW - 14, rowY + 17, 0xFF1A1E2E);
+            gfx.text(this.font, fitWidth(p.name() + " (" + p.trackCount() + ")", panelW - 134), panelX + 18, rowY + 4, 0xFFE6EAFF);
+            gfx.fill(panelX + panelW - 108, rowY + 1, panelX + panelW - 72, rowY + 16, 0xFF3B4CCA);
+            gfx.text(this.font, "Play", panelX + panelW - 100, rowY + 4, 0xFFFFFFFF);
+            gfx.fill(panelX + panelW - 68, rowY + 1, panelX + panelW - 38, rowY + 16, 0xFF2B3554);
+            gfx.text(this.font, "+Q", panelX + panelW - 59, rowY + 4, 0xFFD5DCFF);
+            gfx.fill(panelX + panelW - 34, rowY + 1, panelX + panelW - 16, rowY + 16, 0xFF5A2A35);
+            gfx.text(this.font, "X", panelX + panelW - 28, rowY + 4, 0xFFFFD0D5);
+            rowY += 19;
+        }
     }
 
     private void renderQueueBody(GuiGraphicsExtractor gfx, SyncStatePayload sync, int listY) {
@@ -287,6 +352,38 @@ public class BeatCraftScreen extends Screen {
                     }
                     rowY += 19;
                 }
+            } else if (viewingPlaylists) {
+                if (mouseX >= panelX + 14 && mouseX <= panelX + 124 && mouseY >= listY + 12 && mouseY <= listY + 29) {
+                    String name = searchBox.getValue().trim();
+                    if (name.isEmpty()) {
+                        name = "Playlist " + (YouTubeAudioEngine.getLatestPlaylists().size() + 1);
+                    }
+                    ClientPlayNetworking.send(new PlaylistActionPayload(PlaylistAction.SAVE_CURRENT.ordinal(), selectedMode.ordinal(), BlockPos.ZERO, name));
+                    searchBox.setValue("");
+                    return true;
+                }
+                List<PlaylistSummary> playlists = YouTubeAudioEngine.getLatestPlaylists();
+                int rowY = listY + 32;
+                for (int i = 0; i < Math.min(4, playlists.size()); i++) {
+                    PlaylistSummary p = playlists.get(i);
+                    if (mouseY >= rowY && mouseY <= rowY + 17) {
+                        if (mouseX >= panelX + panelW - 108 && mouseX <= panelX + panelW - 72) {
+                            ClientPlayNetworking.send(new PlaylistActionPayload(PlaylistAction.PLAY.ordinal(), selectedMode.ordinal(), BlockPos.ZERO, p.name()));
+                            viewingPlaylists = false;
+                            return true;
+                        }
+                        if (mouseX >= panelX + panelW - 68 && mouseX <= panelX + panelW - 38) {
+                            ClientPlayNetworking.send(new PlaylistActionPayload(PlaylistAction.ENQUEUE.ordinal(), selectedMode.ordinal(), BlockPos.ZERO, p.name()));
+                            viewingPlaylists = false;
+                            return true;
+                        }
+                        if (mouseX >= panelX + panelW - 34 && mouseX <= panelX + panelW - 16) {
+                            ClientPlayNetworking.send(new PlaylistActionPayload(PlaylistAction.DELETE.ordinal(), selectedMode.ordinal(), BlockPos.ZERO, p.name()));
+                            return true;
+                        }
+                    }
+                    rowY += 19;
+                }
             } else if (selectedMode == PlayMode.JAM) {
                 if (jam == null || !jam.inSession()) {
                     if (mouseX >= panelX + 14 && mouseX <= panelX + 146 && mouseY >= listY && mouseY <= listY + 18) {
@@ -345,7 +442,7 @@ public class BeatCraftScreen extends Screen {
         if (sync == null || sync.queue().isEmpty()) return false;
         int rowY = listY + 12;
         for (int i = 0; i < Math.min(5, sync.queue().size()); i++) {
-            if (mouseY >= rowY && mouseY <= rowY + 17) {
+            if (mouseY >= rowY && mouseY <= rowY + 17 && mouseX >= panelX + 14 && mouseX <= panelX + panelW - 14) {
                 if (i > 0 && mouseX >= panelX + panelW - 64 && mouseX <= panelX + panelW - 38) {
                     sendControl(ControlAction.MOVE_TOP, selectedMode, i);
                     return true;
@@ -354,6 +451,8 @@ public class BeatCraftScreen extends Screen {
                     sendControl(ControlAction.REMOVE_AT, selectedMode, i);
                     return true;
                 }
+                sendControl(ControlAction.PLAY_AT, selectedMode, i);
+                return true;
             }
             rowY += 19;
         }

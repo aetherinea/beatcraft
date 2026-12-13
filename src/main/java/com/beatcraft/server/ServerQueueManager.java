@@ -81,6 +81,7 @@ public final class ServerQueueManager {
     private static final class SavedState {
         Map<String, SavedRoom> personalRooms = new HashMap<>();
         List<SavedSpeaker> speakerRooms = new ArrayList<>();
+        Map<String, Map<String, List<TrackInfo>>> playlists = new HashMap<>();
     }
 
     private static final class SavedSpeaker {
@@ -121,6 +122,7 @@ public final class ServerQueueManager {
     private static final QueueRoom EMPTY_ROOM = new QueueRoom();
     private static final QueueRoom GLOBAL_ROOM = new QueueRoom();
     private static final Map<UUID, QueueRoom> PERSONAL_ROOMS = new HashMap<>();
+    private static final Map<UUID, Map<String, List<TrackInfo>>> PLAYER_PLAYLISTS = new LinkedHashMap<>();
     private static final Map<SpeakerKey, QueueRoom> SPEAKER_ROOMS = new HashMap<>();
     private static final Map<UUID, JamSession> JAM_SESSIONS = new LinkedHashMap<>();
     private static final Map<UUID, UUID> PLAYER_JAM = new HashMap<>();
@@ -179,6 +181,7 @@ public final class ServerQueueManager {
             playerManager = null;
         }
         PERSONAL_ROOMS.clear();
+        PLAYER_PLAYLISTS.clear();
         SPEAKER_ROOMS.clear();
         JAM_SESSIONS.clear();
         PLAYER_JAM.clear();
@@ -246,6 +249,15 @@ public final class ServerQueueManager {
                     state.speakerRooms.add(ss);
                 }
             }
+            for (var entry : PLAYER_PLAYLISTS.entrySet()) {
+                if (!entry.getValue().isEmpty()) {
+                    Map<String, List<TrackInfo>> copy = new LinkedHashMap<>();
+                    for (var pl : entry.getValue().entrySet()) {
+                        copy.put(pl.getKey(), new ArrayList<>(pl.getValue()));
+                    }
+                    state.playlists.put(entry.getKey().toString(), copy);
+                }
+            }
             if (statePath == null) return;
             Files.createDirectories(statePath.getParent());
             Path tmp = statePath.resolveSibling("beatcraft-state.json.tmp");
@@ -262,6 +274,7 @@ public final class ServerQueueManager {
 
     private static void loadState() {
         PERSONAL_ROOMS.clear();
+        PLAYER_PLAYLISTS.clear();
         SPEAKER_ROOMS.clear();
         if (statePath == null || !Files.exists(statePath)) return;
         try {
@@ -289,12 +302,29 @@ public final class ServerQueueManager {
                     SPEAKER_ROOMS.put(new SpeakerKey(dim, pos), fromSavedRoom(ss.room));
                 }
             }
+            if (state.playlists != null) {
+                for (var entry : state.playlists.entrySet()) {
+                    try {
+                        UUID pid = UUID.fromString(entry.getKey());
+                        if (entry.getValue() != null) {
+                            Map<String, List<TrackInfo>> map = new LinkedHashMap<>();
+                            for (var pl : entry.getValue().entrySet()) {
+                                if (pl.getKey() != null && pl.getValue() != null && !pl.getValue().isEmpty()) {
+                                    map.put(pl.getKey(), new ArrayList<>(pl.getValue()));
+                                }
+                            }
+                            if (!map.isEmpty()) PLAYER_PLAYLISTS.put(pid, map);
+                        }
+                    } catch (IllegalArgumentException ignored) {}
+                }
+            }
         } catch (IOException | JsonParseException e) {
             LOGGER.error("Failed to load beatcraft-state.json", e);
         }
     }
 
     public static void onPlayerReady(ServerPlayer player, MinecraftServer server) {
+        sendPlaylistList(player);
         UUID pid = player.getUUID();
         QueueRoom personal = PERSONAL_ROOMS.get(pid);
         if (personal != null && !personal.isEmptyState()) {
@@ -500,6 +530,24 @@ public final class ServerQueueManager {
                     int idx = payload.actionOrdinal();
                     if (idx < 0 || idx >= JamAction.values().length) return;
                     handleJamAction(context.player(), JamAction.values()[idx], payload.targetId(), payload.textArg(), context.server());
+                })
+        );
+
+        ServerPlayNetworking.registerGlobalReceiver(PlaylistActionPayload.TYPE, (payload, context) ->
+                context.server().execute(() -> {
+                    int actIdx = payload.actionOrdinal();
+                    int modeIdx = payload.targetModeOrdinal();
+                    if (actIdx < 0 || actIdx >= PlaylistAction.values().length) return;
+                    if (modeIdx < 0 || modeIdx >= PlayMode.values().length) return;
+                    handlePlaylistAction(
+                            context.player(),
+                            PlaylistAction.values()[actIdx],
+                            PlayMode.values()[modeIdx],
+                            context.player().level().dimension(),
+                            payload.speakerPos(),
+                            payload.playlistName(),
+                            context.server()
+                    );
                 })
         );
     }
@@ -783,7 +831,7 @@ public final class ServerQueueManager {
                     room.disconnectPaused = false;
                 }
             }
-            case SKIP -> advanceRoom(room);
+            case SKIP -> advanceRoom(room, true);
             case LOOP -> room.looping = !room.looping;
             case CLEAR -> {
                 room.queue.clear();
@@ -800,6 +848,26 @@ public final class ServerQueueManager {
                 if (idx > 0 && idx < room.queue.size()) {
                     TrackInfo t = room.queue.remove(idx);
                     room.queue.add(0, t);
+                }
+            }
+            case PLAY_AT -> {
+                if (idx >= 0 && idx < room.queue.size()) {
+                    room.current = room.queue.remove(idx);
+                    room.startedEpochMs = System.currentTimeMillis();
+                    room.pausedPositionMs = 0L;
+                    room.paused = false;
+                    room.chunkPaused = false;
+                    room.disconnectPaused = false;
+                    if (mode == PlayMode.PERSONAL) {
+                        PLAYER_ACTIVE_CHANNEL.put(player.getUUID(), PlayMode.PERSONAL);
+                        GLOBAL_SUBSCRIBERS.remove(player.getUUID());
+                    } else if (mode == PlayMode.GLOBAL) {
+                        PLAYER_ACTIVE_CHANNEL.put(player.getUUID(), PlayMode.GLOBAL);
+                        GLOBAL_SUBSCRIBERS.add(player.getUUID());
+                    } else if (mode == PlayMode.JAM) {
+                        PLAYER_ACTIVE_CHANNEL.put(player.getUUID(), PlayMode.JAM);
+                        GLOBAL_SUBSCRIBERS.remove(player.getUUID());
+                    }
                 }
             }
             case JOIN_GLOBAL -> {
@@ -829,10 +897,10 @@ public final class ServerQueueManager {
         broadcastRoom(player, mode, dim, speakerPos, room, true, server);
     }
 
-    private static void advanceRoom(QueueRoom room) {
+    private static void advanceRoom(QueueRoom room, boolean manualSkip) {
         room.chunkPaused = false;
         room.disconnectPaused = false;
-        if (room.looping && room.current != null) {
+        if (!manualSkip && room.looping && room.current != null) {
             room.startedEpochMs = System.currentTimeMillis();
             room.pausedPositionMs = 0L;
             room.paused = false;
@@ -925,7 +993,7 @@ public final class ServerQueueManager {
 
     private static boolean checkAdvance(QueueRoom room, PlayMode mode, ResourceKey<Level> dim, BlockPos pos, ServerPlayer owner, MinecraftServer server) {
         if (room.current != null && !room.paused && room.currentPositionMs() >= room.current.durationMs()) {
-            advanceRoom(room);
+            advanceRoom(room, false);
             broadcastRoom(owner, mode, dim, pos, room, true, server);
             return true;
         }
@@ -1006,5 +1074,122 @@ public final class ServerQueueManager {
                 s.modeOrdinal(), s.speakerPos(), s.forPlayback(), s.hasTrack(), s.currentTrack(),
                 s.positionMs(), s.serverEpochMs(), s.paused(), s.looping(), globalSub, s.queue()
         ));
+    }
+
+    private static void handlePlaylistAction(ServerPlayer player, PlaylistAction action, PlayMode mode,
+                                             ResourceKey<Level> dim, BlockPos speakerPos, String rawName,
+                                             MinecraftServer server) {
+        UUID pid = player.getUUID();
+        Map<String, List<TrackInfo>> mine = PLAYER_PLAYLISTS.computeIfAbsent(pid, k -> new LinkedHashMap<>());
+        String name = rawName != null ? rawName.trim() : "";
+        if (name.length() > 48) name = name.substring(0, 48);
+
+        switch (action) {
+            case REQUEST_LIST -> sendPlaylistList(player);
+            case SAVE_CURRENT -> {
+                if (mode == PlayMode.SPEAKER && !isValidSpeakerInteraction(player, speakerPos)) return;
+                QueueRoom source = (mode == PlayMode.SPEAKER)
+                        ? SPEAKER_ROOMS.get(new SpeakerKey(dim, speakerPos))
+                        : getRoom(pid, mode, dim, speakerPos);
+                if (source == null || (source.current == null && source.queue.isEmpty())) {
+                    player.sendSystemMessage(Component.literal("[BeatCraft] Queue is empty — nothing to save."));
+                    return;
+                }
+                if (mine.size() >= 32 && !mine.containsKey(name)) {
+                    player.sendSystemMessage(Component.literal("[BeatCraft] Max 32 playlists reached."));
+                    return;
+                }
+                if (name.isEmpty()) {
+                    int n = mine.size() + 1;
+                    while (mine.containsKey("Playlist " + n)) n++;
+                    name = "Playlist " + n;
+                }
+                List<TrackInfo> tracks = new ArrayList<>();
+                if (source.current != null) tracks.add(source.current);
+                for (TrackInfo t : source.queue) {
+                    if (tracks.size() >= ServerConfig.get().maxQueueSize) break;
+                    tracks.add(t);
+                }
+                mine.put(name, tracks);
+                saveState();
+                sendPlaylistList(player);
+                player.sendSystemMessage(Component.literal("[BeatCraft] Saved playlist \"" + name + "\" (" + tracks.size() + " tracks)."));
+            }
+            case PLAY, ENQUEUE -> {
+                List<TrackInfo> tracks = mine.get(name);
+                if (tracks == null || tracks.isEmpty()) return;
+                if (mode == PlayMode.GLOBAL && !canControlGlobal(player)) return;
+                if (mode == PlayMode.SPEAKER && !isValidSpeakerInteraction(player, speakerPos)) return;
+                if (mode == PlayMode.JAM && !PLAYER_JAM.containsKey(pid)) return;
+
+                QueueRoom target = getRoom(pid, mode, dim, speakerPos);
+                if (target == null) return;
+
+                boolean startNow = (action == PlaylistAction.PLAY) || target.current == null;
+                if (action == PlaylistAction.PLAY) {
+                    target.queue.clear();
+                    target.current = tracks.get(0);
+                    target.startedEpochMs = System.currentTimeMillis();
+                    target.paused = false;
+                    target.chunkPaused = false;
+                    target.disconnectPaused = false;
+                    target.pausedPositionMs = 0L;
+                    for (int i = 1; i < tracks.size() && target.queue.size() < ServerConfig.get().maxQueueSize; i++) {
+                        target.queue.add(tracks.get(i));
+                    }
+                } else {
+                    int startIdx = 0;
+                    if (target.current == null) {
+                        target.current = tracks.get(0);
+                        target.startedEpochMs = System.currentTimeMillis();
+                        target.paused = false;
+                        target.chunkPaused = false;
+                        target.disconnectPaused = false;
+                        target.pausedPositionMs = 0L;
+                        startIdx = 1;
+                    }
+                    for (int i = startIdx; i < tracks.size() && target.queue.size() < ServerConfig.get().maxQueueSize; i++) {
+                        target.queue.add(tracks.get(i));
+                    }
+                }
+
+                if (startNow) {
+                    if (mode == PlayMode.PERSONAL) {
+                        PLAYER_ACTIVE_CHANNEL.put(pid, PlayMode.PERSONAL);
+                        GLOBAL_SUBSCRIBERS.remove(pid);
+                    } else if (mode == PlayMode.GLOBAL) {
+                        PLAYER_ACTIVE_CHANNEL.put(pid, PlayMode.GLOBAL);
+                        GLOBAL_SUBSCRIBERS.add(pid);
+                    } else if (mode == PlayMode.JAM) {
+                        PLAYER_ACTIVE_CHANNEL.put(pid, PlayMode.JAM);
+                        GLOBAL_SUBSCRIBERS.remove(pid);
+                    }
+                }
+                if (mode == PlayMode.PERSONAL || mode == PlayMode.SPEAKER) {
+                    saveState();
+                }
+                boolean forPlayback = (mode == PlayMode.SPEAKER) || startNow
+                        || PLAYER_ACTIVE_CHANNEL.getOrDefault(pid, PlayMode.PERSONAL) == mode;
+                broadcastRoom(player, mode, dim, speakerPos, target, forPlayback, server);
+            }
+            case DELETE -> {
+                if (mine.remove(name) != null) {
+                    saveState();
+                    sendPlaylistList(player);
+                }
+            }
+        }
+    }
+
+    private static void sendPlaylistList(ServerPlayer player) {
+        if (player.hasDisconnected()) return;
+        Map<String, List<TrackInfo>> mine = PLAYER_PLAYLISTS.get(player.getUUID());
+        List<PlaylistSummary> list = new ArrayList<>();
+        if (mine != null) {
+            for (var entry : mine.entrySet()) {
+                list.add(new PlaylistSummary(entry.getKey(), entry.getValue().size()));
+            }
+        }
+        ServerPlayNetworking.send(player, new PlaylistListPayload(list));
     }
 }

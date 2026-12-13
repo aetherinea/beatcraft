@@ -1,6 +1,7 @@
 package com.beatcraft.client.audio;
 
 import com.beatcraft.network.BeatCraftPayloads.JamStatePayload;
+import com.beatcraft.network.BeatCraftPayloads.PlaylistSummary;
 import com.beatcraft.network.BeatCraftPayloads.PlayMode;
 import com.beatcraft.network.BeatCraftPayloads.SyncStatePayload;
 import com.beatcraft.network.BeatCraftPayloads.TrackInfo;
@@ -74,6 +75,7 @@ public final class YouTubeAudioEngine {
     private static volatile float masterVolume = 0.7f;
     private static volatile SyncStatePayload latestSync = null;
     private static volatile List<TrackInfo> lastSearchResults = List.of();
+    private static volatile List<PlaylistSummary> latestPlaylists = List.of();
     private static final Map<PlayMode, SyncStatePayload> viewSyncByMode = new EnumMap<>(PlayMode.class);
     private static final Map<String, SyncStatePayload> speakerViewSync = new ConcurrentHashMap<>();
     private static final Map<String, Long> FAILED_RESOLVE_UNTIL_MS = new ConcurrentHashMap<>();
@@ -253,8 +255,11 @@ public final class YouTubeAudioEngine {
                     backendLogged = true;
                 }
                 return true;
+            } catch (LinkageError e) {
+                LOGGER.warn("OpenAL native library unavailable, falling back to Java Sound: {}", e.getMessage());
+                openAlSupported = false;
+                return false;
             } catch (Throwable t) {
-                LOGGER.warn("OpenAL backend unavailable, falling back to Java Sound: {}", t.getMessage());
                 return false;
             }
         }
@@ -276,48 +281,27 @@ public final class YouTubeAudioEngine {
         }
 
         private void writeOpenAl(byte[] pcm, int sampleRate, int channels, long gen) throws InterruptedException {
-            synchronized (audioLock) {
-                if (!running || gen != playGeneration || paused) return;
-                if (!initOpenAl()) {
-                    openAlSupported = false;
-                    return;
-                }
-                AL10.alSourcef(alSource, AL10.AL_GAIN, effectiveGain());
-
-                int processed = AL10.alGetSourcei(alSource, AL10.AL_BUFFERS_PROCESSED);
-                if (processed > 0) {
-                    int buf = AL10.alSourceUnqueueBuffers(alSource);
-                    fillAndQueue(buf, pcm, sampleRate, channels);
-                    return;
-                }
-
-                if (nextInitialBuffer < AL_BUFFER_COUNT) {
-                    fillAndQueue(alBuffers[nextInitialBuffer++], pcm, sampleRate, channels);
-                    return;
-                }
-            }
-
             while (running && gen == playGeneration && !paused) {
-                Thread.sleep(5);
+                boolean ready;
                 synchronized (audioLock) {
-                    if (alSource == 0 || paused || gen != playGeneration) return;
-                    if (!AL10.alIsSource(alSource)) {
-                        alSource = 0;
-                        alBuffers = null;
-                        nextInitialBuffer = 0;
-                        if (!initOpenAl()) return;
-                    }
-                    AL10.alSourcef(alSource, AL10.AL_GAIN, effectiveGain());
-                    if (AL10.alGetSourcei(alSource, AL10.AL_BUFFERS_PROCESSED) > 0) {
-                        int buf = AL10.alSourceUnqueueBuffers(alSource);
-                        fillAndQueue(buf, pcm, sampleRate, channels);
-                        return;
-                    }
-                    if (nextInitialBuffer < AL_BUFFER_COUNT) {
-                        fillAndQueue(alBuffers[nextInitialBuffer++], pcm, sampleRate, channels);
-                        return;
+                    if (!running || gen != playGeneration || paused) return;
+                    ready = initOpenAl();
+                    if (ready) {
+                        AL10.alSourcef(alSource, AL10.AL_GAIN, effectiveGain());
+                        int processed = AL10.alGetSourcei(alSource, AL10.AL_BUFFERS_PROCESSED);
+                        if (processed > 0) {
+                            int buf = AL10.alSourceUnqueueBuffers(alSource);
+                            fillAndQueue(buf, pcm, sampleRate, channels);
+                            return;
+                        }
+                        if (nextInitialBuffer < AL_BUFFER_COUNT) {
+                            fillAndQueue(alBuffers[nextInitialBuffer++], pcm, sampleRate, channels);
+                            return;
+                        }
                     }
                 }
+                if (!openAlSupported) return;
+                Thread.sleep(ready ? 5 : 100);
             }
         }
 
@@ -417,6 +401,7 @@ public final class YouTubeAudioEngine {
         FAILED_RESOLVE_UNTIL_MS.clear();
         latestJamState = null;
         lastSearchResults = List.of();
+        latestPlaylists = List.of();
         for (AudioChannel ch : CHANNELS.values()) {
             ch.destroy();
         }
@@ -517,6 +502,8 @@ public final class YouTubeAudioEngine {
     public static void setLatestJamState(JamStatePayload state) { latestJamState = state; }
     public static List<TrackInfo> getLastSearchResults() { return lastSearchResults; }
     public static void setSearchResults(List<TrackInfo> list) { lastSearchResults = list; }
+    public static List<PlaylistSummary> getLatestPlaylists() { return latestPlaylists; }
+    public static void setLatestPlaylists(List<PlaylistSummary> list) { latestPlaylists = list; }
 
     public static void applySync(SyncStatePayload sync) {
         int idx = Math.clamp(sync.modeOrdinal(), 0, PlayMode.values().length - 1);

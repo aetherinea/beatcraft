@@ -18,6 +18,8 @@ import java.util.List;
 public class SpeakerScreen extends Screen {
     private final BlockPos speakerPos;
     private EditBox searchBox;
+    private Button playlistsButton;
+    private boolean viewingPlaylists = false;
     private boolean draggingVolume = false;
     private long lastFrameMs = Util.getMillis();
 
@@ -35,6 +37,14 @@ public class SpeakerScreen extends Screen {
         panelY = (this.height - panelH) / 2;
         YouTubeAudioEngine.setSearchResults(List.of());
 
+        playlistsButton = addRenderableWidget(Button.builder(Component.literal("Playlists"), b -> {
+            viewingPlaylists = !viewingPlaylists;
+            YouTubeAudioEngine.setSearchResults(List.of());
+            if (viewingPlaylists) {
+                ClientPlayNetworking.send(new PlaylistActionPayload(PlaylistAction.REQUEST_LIST.ordinal(), PlayMode.SPEAKER.ordinal(), speakerPos, ""));
+            }
+        }).bounds(panelX + panelW - 76, panelY + 10, 62, 16).build());
+
         searchBox = new EditBox(this.font, panelX + 14, panelY + 36, panelW - 92, 18, Component.literal("Search YouTube or paste URL..."));
         searchBox.setMaxLength(256);
         searchBox.setHint(Component.literal("Search YouTube or paste URL..."));
@@ -43,6 +53,7 @@ public class SpeakerScreen extends Screen {
         addRenderableWidget(Button.builder(Component.literal("Search"), b -> {
             String q = searchBox.getValue().trim();
             if (!q.isEmpty()) {
+                viewingPlaylists = false;
                 ClientPlayNetworking.send(new SearchRequestPayload(q, false, false, PlayMode.SPEAKER.ordinal(), speakerPos));
             }
         }).bounds(panelX + panelW - 72, panelY + 35, 58, 20).build());
@@ -62,6 +73,7 @@ public class SpeakerScreen extends Screen {
         }).bounds(panelX + 188, ctrlY, 46, 20).build());
 
         sendControl(ControlAction.REQUEST_SYNC, -1);
+        ClientPlayNetworking.send(new PlaylistActionPayload(PlaylistAction.REQUEST_LIST.ordinal(), PlayMode.SPEAKER.ordinal(), speakerPos, ""));
     }
 
     private void sendControl(ControlAction action, int idx) {
@@ -75,6 +87,9 @@ public class SpeakerScreen extends Screen {
 
     @Override
     public void extractRenderState(GuiGraphicsExtractor gfx, int mouseX, int mouseY, float delta) {
+        if (playlistsButton != null) {
+            playlistsButton.setMessage(Component.literal(viewingPlaylists ? "Queue" : "Playlists"));
+        }
         long nowMs = Util.getMillis();
         lastFrameMs = nowMs;
         float eqPhase = (nowMs % 6283L) * 0.006f;
@@ -101,6 +116,30 @@ public class SpeakerScreen extends Screen {
                 gfx.fill(panelX + panelW - 46, rowY + 1, panelX + panelW - 16, rowY + 16, 0xFF2B3554);
                 gfx.text(this.font, "+Q", panelX + panelW - 37, rowY + 4, 0xFFD5DCFF);
                 rowY += 19;
+            }
+        } else if (viewingPlaylists) {
+            gfx.text(this.font, "Saved Playlists (Target: Speaker)", panelX + 14, listY, 0xFF9AA5CE);
+            gfx.fill(panelX + 14, listY + 12, panelX + 124, listY + 29, 0xFF2E6B4F);
+            gfx.text(this.font, "+ Save Queue", panelX + 24, listY + 16, 0xFFFFFFFF);
+            gfx.text(this.font, "Type name in box above", panelX + 132, listY + 16, 0xFF7D748E);
+
+            List<PlaylistSummary> playlists = YouTubeAudioEngine.getLatestPlaylists();
+            int rowY = listY + 32;
+            if (playlists.isEmpty()) {
+                gfx.text(this.font, "No saved playlists yet. Save speaker queue!", panelX + 18, rowY + 6, 0xFF7D748E);
+            } else {
+                for (int i = 0; i < Math.min(4, playlists.size()); i++) {
+                    PlaylistSummary p = playlists.get(i);
+                    gfx.fill(panelX + 14, rowY, panelX + panelW - 14, rowY + 17, 0xFF1E1B2B);
+                    gfx.text(this.font, fitWidth(p.name() + " (" + p.trackCount() + ")", panelW - 134), panelX + 18, rowY + 4, 0xFFE6EAFF);
+                    gfx.fill(panelX + panelW - 108, rowY + 1, panelX + panelW - 72, rowY + 16, 0xFFB86B2B);
+                    gfx.text(this.font, "Play", panelX + panelW - 100, rowY + 4, 0xFFFFFFFF);
+                    gfx.fill(panelX + panelW - 68, rowY + 1, panelX + panelW - 38, rowY + 16, 0xFF2B3554);
+                    gfx.text(this.font, "+Q", panelX + panelW - 59, rowY + 4, 0xFFD5DCFF);
+                    gfx.fill(panelX + panelW - 34, rowY + 1, panelX + panelW - 16, rowY + 16, 0xFF5A2A35);
+                    gfx.text(this.font, "X", panelX + panelW - 28, rowY + 4, 0xFFFFD0D5);
+                    rowY += 19;
+                }
             }
         } else {
             int qSize = sync != null ? sync.queue().size() : 0;
@@ -177,12 +216,44 @@ public class SpeakerScreen extends Screen {
                     }
                     rowY += 19;
                 }
+            } else if (viewingPlaylists) {
+                if (mouseX >= panelX + 14 && mouseX <= panelX + 124 && mouseY >= listY + 12 && mouseY <= listY + 29) {
+                    String name = searchBox.getValue().trim();
+                    if (name.isEmpty()) {
+                        name = "Playlist " + (YouTubeAudioEngine.getLatestPlaylists().size() + 1);
+                    }
+                    ClientPlayNetworking.send(new PlaylistActionPayload(PlaylistAction.SAVE_CURRENT.ordinal(), PlayMode.SPEAKER.ordinal(), speakerPos, name));
+                    searchBox.setValue("");
+                    return true;
+                }
+                List<PlaylistSummary> playlists = YouTubeAudioEngine.getLatestPlaylists();
+                int rowY = listY + 32;
+                for (int i = 0; i < Math.min(4, playlists.size()); i++) {
+                    PlaylistSummary p = playlists.get(i);
+                    if (mouseY >= rowY && mouseY <= rowY + 17) {
+                        if (mouseX >= panelX + panelW - 108 && mouseX <= panelX + panelW - 72) {
+                            ClientPlayNetworking.send(new PlaylistActionPayload(PlaylistAction.PLAY.ordinal(), PlayMode.SPEAKER.ordinal(), speakerPos, p.name()));
+                            viewingPlaylists = false;
+                            return true;
+                        }
+                        if (mouseX >= panelX + panelW - 68 && mouseX <= panelX + panelW - 38) {
+                            ClientPlayNetworking.send(new PlaylistActionPayload(PlaylistAction.ENQUEUE.ordinal(), PlayMode.SPEAKER.ordinal(), speakerPos, p.name()));
+                            viewingPlaylists = false;
+                            return true;
+                        }
+                        if (mouseX >= panelX + panelW - 34 && mouseX <= panelX + panelW - 16) {
+                            ClientPlayNetworking.send(new PlaylistActionPayload(PlaylistAction.DELETE.ordinal(), PlayMode.SPEAKER.ordinal(), speakerPos, p.name()));
+                            return true;
+                        }
+                    }
+                    rowY += 19;
+                }
             } else {
                 SyncStatePayload sync = YouTubeAudioEngine.getSpeakerViewSync(speakerPos);
                 if (sync != null && !sync.queue().isEmpty()) {
                     int rowY = listY + 12;
                     for (int i = 0; i < Math.min(5, sync.queue().size()); i++) {
-                        if (mouseY >= rowY && mouseY <= rowY + 17) {
+                        if (mouseY >= rowY && mouseY <= rowY + 17 && mouseX >= panelX + 14 && mouseX <= panelX + panelW - 14) {
                             if (i > 0 && mouseX >= panelX + panelW - 64 && mouseX <= panelX + panelW - 38) {
                                 sendControl(ControlAction.MOVE_TOP, i);
                                 return true;
@@ -191,6 +262,8 @@ public class SpeakerScreen extends Screen {
                                 sendControl(ControlAction.REMOVE_AT, i);
                                 return true;
                             }
+                            sendControl(ControlAction.PLAY_AT, i);
+                            return true;
                         }
                         rowY += 19;
                     }
