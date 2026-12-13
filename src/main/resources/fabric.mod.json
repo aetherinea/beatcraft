@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "id": "beatcraft",
+  "version": "${version}",
+  "name": "BeatCraft",
+  "description": "Lightweight animated YouTube music player for Fabric 26.3 with Personal, Global, and 3D Speaker modes.",
+  "authors": ["BeatCraft"],
+  "license": "MIT",
+  "environment": "*",
+  "entrypoints": {
+    "main": [
+      "com.beatcraft.BeatCraftMod"
+    ],
+    "client": [
+      "com.beatcraft.client.BeatCraftClient"
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=0.19.5",
+    "minecraft": "~26.3",
+    "java": ">=25",
+    "fabric-api": "*"
+  }
+}
