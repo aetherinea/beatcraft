@@ -70,9 +70,12 @@ public final class YouTubeAudioEngine {
         running = true;
         manager = new DefaultAudioPlayerManager();
         manager.getConfiguration().setOutputFormat(PCM_FORMAT);
+        YoutubeSourceOptions ytOptions = new YoutubeSourceOptions()
+                .setAllowSearch(true)
+                .setRemoteCipher("https://cipher.kikkia.dev/", "", "beatcraft");
         manager.registerSourceManager(new YoutubeAudioSourceManager(
-                new YoutubeSourceOptions().setAllowSearch(true),
-                new Ios(), new MWeb(), new TvHtml5Simply(), new AndroidVr(),
+                ytOptions,
+                new MWeb(), new TvHtml5Simply(), new AndroidVr(), new Ios(),
                 new WebEmbedded(), new Web(), new Music()
         ));
         player = manager.createPlayer();

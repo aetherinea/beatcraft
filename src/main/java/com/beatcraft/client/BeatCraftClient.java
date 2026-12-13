@@ -35,7 +35,7 @@ public class BeatCraftClient implements ClientModInitializer {
         ));
 
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) ->
-                ClientPlayNetworking.send(new ClientHelloPayload("0.7.0"))
+                ClientPlayNetworking.send(new ClientHelloPayload("0.8.0"))
         );
 
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) ->

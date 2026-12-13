@@ -99,9 +99,12 @@ public final class ServerQueueManager {
                 new ThreadPoolExecutor.AbortPolicy()
         );
         playerManager = new DefaultAudioPlayerManager();
+        YoutubeSourceOptions ytOptions = new YoutubeSourceOptions()
+                .setAllowSearch(true)
+                .setRemoteCipher("https://cipher.kikkia.dev/", "", "beatcraft");
         playerManager.registerSourceManager(new YoutubeAudioSourceManager(
-                new YoutubeSourceOptions().setAllowSearch(true),
-                new Ios(), new MWeb(), new TvHtml5Simply(), new AndroidVr(),
+                ytOptions,
+                new MWeb(), new TvHtml5Simply(), new AndroidVr(), new Ios(),
                 new WebEmbedded(), new Web(), new Music()
         ));
     }
