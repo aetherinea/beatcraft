@@ -14,7 +14,7 @@ public final class NowPlayingHud {
         if (sync == null || !sync.hasTrack() || sync.paused()) return;
 
         Minecraft mc = Minecraft.getInstance();
-        if (mc.options.hideGui || mc.gui.screen() instanceof BeatCraftScreen) return;
+        if (mc.gui.screen() instanceof BeatCraftScreen) return;
 
         float eqPhase = (Util.getMillis() % 6283L) * 0.006f;
         int x = 10, y = 10, w = 168, h = 24;

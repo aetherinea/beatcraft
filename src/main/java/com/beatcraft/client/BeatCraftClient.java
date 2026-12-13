@@ -26,7 +26,7 @@ public class BeatCraftClient implements ClientModInitializer {
     public void onInitializeClient() {
         YouTubeAudioEngine.init();
 
-        openMenuKey = KeyMappingHelper.registerKeyBinding(new KeyMapping(
+        openMenuKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
                 "key.beatcraft.open_menu",
                 InputConstants.Type.KEYBOARD,
                 InputConstants.KEY_M,
@@ -34,7 +34,7 @@ public class BeatCraftClient implements ClientModInitializer {
         ));
 
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) ->
-                ClientPlayNetworking.send(new ClientHelloPayload("1.0.1"))
+                ClientPlayNetworking.send(new ClientHelloPayload("0.2.0"))
         );
 
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) ->
