@@ -299,20 +299,17 @@ public final class YouTubeAudioEngine {
                 AudioFormat base = encoded.getFormat();
                 float sr = base.getSampleRate() > 0 ? base.getSampleRate() : 44100f;
                 int ch = base.getChannels() > 0 ? base.getChannels() : 2;
-                AudioFormat pcmFormat = new AudioFormat(
-                        AudioFormat.Encoding.PCM_SIGNED,
-                        sr,
-                        16,
-                        ch,
-                        ch * 2,
-                        sr,
-                        false
-                );
+                AudioFormat[] targets = AudioSystem.getTargetFormats(AudioFormat.Encoding.PCM_SIGNED, base);
+                AudioFormat pcmFormat = (targets != null && targets.length > 0)
+                        ? targets[0]
+                        : new AudioFormat(AudioFormat.Encoding.PCM_SIGNED, sr, 16, ch, ch * 2, sr, true);
 
                 try (AudioInputStream pcmStream = AudioSystem.getAudioInputStream(pcmFormat, encoded)) {
                     statusText = "";
-                    int sampleRate = Math.round(sr);
-                    LOGGER.info("Pure-Java AAC playback started for {} ({} Hz, {} ch)", videoId, sampleRate, ch);
+                    int sampleRate = Math.round(pcmFormat.getSampleRate() > 0 ? pcmFormat.getSampleRate() : sr);
+                    int outChannels = pcmFormat.getChannels() > 0 ? pcmFormat.getChannels() : ch;
+                    boolean bigEndian = pcmFormat.isBigEndian();
+                    LOGGER.info("Pure-Java AAC playback started for {} ({} Hz, {} ch, bigEndian={})", videoId, sampleRate, outChannels, bigEndian);
 
                     byte[] buf = new byte[4096];
                     double decodedMs = 0.0;
@@ -324,14 +321,21 @@ public final class YouTubeAudioEngine {
                         if (!running || gen != playGeneration) break;
                         if (read <= 0) continue;
 
-                        double chunkMs = (read / (ch * 2.0)) * 1000.0 / Math.max(1, sampleRate);
+                        double chunkMs = (read / (outChannels * 2.0)) * 1000.0 / Math.max(1, sampleRate);
                         decodedMs += chunkMs;
                         if (decodedMs < initialTargetPosMs) {
                             continue;
                         }
 
-                        byte[] chunk = (read == buf.length) ? buf : Arrays.copyOf(buf, read);
-                        writePcm(chunk, sampleRate, ch);
+                        byte[] chunk = (read == buf.length) ? Arrays.copyOf(buf, buf.length) : Arrays.copyOf(buf, read);
+                        if (bigEndian) {
+                            for (int i = 0; i + 1 < chunk.length; i += 2) {
+                                byte tmp = chunk[i];
+                                chunk[i] = chunk[i + 1];
+                                chunk[i + 1] = tmp;
+                            }
+                        }
+                        writePcm(chunk, sampleRate, outChannels);
                     }
                 }
             }
