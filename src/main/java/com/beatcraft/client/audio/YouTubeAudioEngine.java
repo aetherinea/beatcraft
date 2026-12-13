@@ -26,20 +26,12 @@ import dev.lavalink.youtube.clients.*;
 import net.minecraft.client.Minecraft;
 import net.minecraft.core.BlockPos;
 import net.minecraft.sounds.SoundSource;
-import net.sourceforge.jaad.aac.Decoder;
-import net.sourceforge.jaad.aac.SampleBuffer;
-import net.sourceforge.jaad.mp4.MP4Container;
-import net.sourceforge.jaad.mp4.api.AudioTrack;
-import net.sourceforge.jaad.mp4.api.Frame;
-import net.sourceforge.jaad.mp4.api.Movie;
-import net.sourceforge.jaad.mp4.api.Track;
 import org.lwjgl.openal.AL10;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import javax.sound.sampled.*;
 import java.io.InputStream;
-import java.io.RandomAccessFile;
 import java.net.URI;
 import java.net.URLDecoder;
 import java.net.http.HttpClient;
@@ -53,6 +45,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
@@ -301,48 +294,44 @@ public final class YouTubeAudioEngine {
                 return;
             }
 
-            try (RandomAccessFile raf = new RandomAccessFile(tempFile.toFile(), "r")) {
-                MP4Container container = new MP4Container(raf);
-                Movie movie = container.getMovie();
-                if (movie == null) {
-                    throw new IllegalStateException("MP4 movie atom missing");
-                }
-                List<Track> tracks = movie.getTracks(AudioTrack.AudioCodec.AAC);
-                if (tracks == null || tracks.isEmpty()) {
-                    throw new IllegalStateException("No AAC audio track in MP4");
-                }
-                AudioTrack track = (AudioTrack) tracks.get(0);
-                Decoder decoder = new Decoder(track.getDecoderSpecificInfo());
-                SampleBuffer sampleBuffer = new SampleBuffer();
-                sampleBuffer.setBigEndian(false);
+            try (AudioInputStream encoded = AudioSystem.getAudioInputStream(tempFile.toFile())) {
+                AudioFormat base = encoded.getFormat();
+                float sr = base.getSampleRate() > 0 ? base.getSampleRate() : 44100f;
+                int ch = base.getChannels() > 0 ? base.getChannels() : 2;
+                AudioFormat pcmFormat = new AudioFormat(
+                        AudioFormat.Encoding.PCM_SIGNED,
+                        sr,
+                        16,
+                        ch,
+                        ch * 2,
+                        sr,
+                        false
+                );
 
-                statusText = "";
-                LOGGER.info("Pure-Java AAC playback started for {}", videoId);
+                try (AudioInputStream pcmStream = AudioSystem.getAudioInputStream(pcmFormat, encoded)) {
+                    statusText = "";
+                    int sampleRate = Math.round(sr);
+                    LOGGER.info("Pure-Java AAC playback started for {} ({} Hz, {} ch)", videoId, sampleRate, ch);
 
-                double decodedMs = 0.0;
-                while (running && gen == playGeneration && track.hasMoreFrames()) {
-                    while (running && gen == playGeneration && pureJavaPaused) {
-                        Thread.sleep(30);
+                    byte[] buf = new byte[4096];
+                    double decodedMs = 0.0;
+                    int read;
+                    while (running && gen == playGeneration && (read = pcmStream.read(buf, 0, buf.length)) != -1) {
+                        while (running && gen == playGeneration && pureJavaPaused) {
+                            Thread.sleep(30);
+                        }
+                        if (!running || gen != playGeneration) break;
+                        if (read <= 0) continue;
+
+                        double chunkMs = (read / (ch * 2.0)) * 1000.0 / Math.max(1, sampleRate);
+                        decodedMs += chunkMs;
+                        if (decodedMs < initialTargetPosMs) {
+                            continue;
+                        }
+
+                        byte[] chunk = (read == buf.length) ? buf : Arrays.copyOf(buf, read);
+                        writePcm(chunk, sampleRate, ch);
                     }
-                    if (!running || gen != playGeneration) break;
-
-                    Frame frame = track.readNextFrame();
-                    if (frame == null) break;
-
-                    decoder.decodeFrame(frame.getData(), sampleBuffer);
-                    byte[] pcm = sampleBuffer.getData();
-                    if (pcm == null || pcm.length == 0) continue;
-
-                    int sampleRate = sampleBuffer.getSampleRate();
-                    int channels = Math.max(1, sampleBuffer.getChannels());
-                    double frameMs = (pcm.length / (channels * 2.0)) * 1000.0 / Math.max(1, sampleRate);
-                    decodedMs += frameMs;
-
-                    if (decodedMs < initialTargetPosMs) {
-                        continue;
-                    }
-
-                    writePcm(pcm, sampleRate, channels);
                 }
             }
         } catch (InterruptedException e) {
