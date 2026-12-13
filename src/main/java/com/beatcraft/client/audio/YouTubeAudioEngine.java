@@ -747,7 +747,10 @@ public final class YouTubeAudioEngine {
                 AudioFormat base = encoded.getFormat();
                 float sr = base.getSampleRate() > 0 ? base.getSampleRate() : 44100f;
                 int channels = base.getChannels() > 0 ? base.getChannels() : 2;
-                AudioFormat pcmFormat = new AudioFormat(AudioFormat.Encoding.PCM_SIGNED, sr, 16, channels, channels * 2, sr, false);
+                AudioFormat[] targets = AudioSystem.getTargetFormats(AudioFormat.Encoding.PCM_SIGNED, base);
+                AudioFormat pcmFormat = (targets != null && targets.length > 0)
+                        ? targets[0]
+                        : new AudioFormat(AudioFormat.Encoding.PCM_SIGNED, sr, 16, channels, channels * 2, sr, true);
 
                 try (AudioInputStream pcmStream = AudioSystem.getAudioInputStream(pcmFormat, encoded)) {
                     ch.statusText = "";
