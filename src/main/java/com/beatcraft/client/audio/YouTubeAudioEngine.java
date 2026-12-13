@@ -57,7 +57,8 @@ public final class YouTubeAudioEngine {
     private static final Logger LOGGER = LoggerFactory.getLogger("BeatCraft-Audio");
     private static final int SAMPLE_RATE = 48000;
     private static final AudioDataFormat PCM_FORMAT = new Pcm16AudioDataFormat(2, SAMPLE_RATE, 960, false);
-    private static final int AL_BUFFER_COUNT = 8;
+    private static final int AL_BUFFER_COUNT = 16;
+    private static final Object OPENAL_LOCK = new Object();
     private static final String REMOTE_CIPHER_URL = "https://cipher.kikkia.dev";
     private static final Pattern PLAYER_JS_PATTERN = Pattern.compile("(/s/player/[a-zA-Z0-9_-]+/[^\"\\\\]+?/base\\.js)");
     private static final String MAIN_CHANNEL_KEY = "MAIN";
@@ -77,6 +78,7 @@ public final class YouTubeAudioEngine {
     private static final Set<String> MUTED_SOURCES = ConcurrentHashMap.newKeySet();
 
     private static volatile float masterVolume = 0.7f;
+    private static volatile float mixHeadroomScale = 1.0f;
     private static volatile SyncStatePayload latestSync = null;
     private static volatile List<TrackInfo> lastSearchResults = List.of();
     private static volatile List<PlaylistSummary> latestPlaylists = List.of();
@@ -120,6 +122,7 @@ public final class YouTubeAudioEngine {
         volatile SyncStatePayload sync = null;
         volatile boolean paused = false;
         volatile float spatialGain = 1.0f;
+        volatile float smoothedGain = 0.0f;
 
         long estimatedPureJavaPosMs() {
             if (paused) return pureJavaOffsetMs;
@@ -163,9 +166,25 @@ public final class YouTubeAudioEngine {
             return masterVolume * spatialGain;
         }
 
+        float targetMixGain() {
+            return effectiveGain() * mixHeadroomScale;
+        }
+
+        float stepSmoothedGain(float maxStep) {
+            float target = targetMixGain();
+            float cur = smoothedGain;
+            float diff = target - cur;
+            if (Math.abs(diff) <= maxStep) {
+                smoothedGain = target;
+            } else {
+                smoothedGain = cur + Math.copySign(maxStep, diff);
+            }
+            return smoothedGain;
+        }
+
         void updateOpenAlGain() {
-            synchronized (audioLock) {
-                float gain = effectiveGain();
+            float gain = stepSmoothedGain(0.05f);
+            synchronized (OPENAL_LOCK) {
                 if (alSource != 0) {
                     try {
                         if (!AL10.alIsSource(alSource)) {
@@ -177,7 +196,6 @@ public final class YouTubeAudioEngine {
                         AL10.alSourcef(alSource, AL10.AL_GAIN, gain);
                     } catch (Throwable ignored) {}
                 }
-
             }
         }
 
@@ -206,14 +224,20 @@ public final class YouTubeAudioEngine {
         }
 
         void flushAudio() {
+            smoothedGain = 0.0f;
             synchronized (audioLock) {
                 if (line != null) line.flush();
+            }
+            synchronized (OPENAL_LOCK) {
                 if (alSource != 0) {
                     try {
-                        AL10.alSourceStop(alSource);
-                        int queued = AL10.alGetSourcei(alSource, AL10.AL_BUFFERS_QUEUED);
-                        while (queued-- > 0) {
-                            AL10.alSourceUnqueueBuffers(alSource);
+                        if (AL10.alIsSource(alSource)) {
+                            AL10.alSourcef(alSource, AL10.AL_GAIN, 0.0f);
+                            AL10.alSourceStop(alSource);
+                            int queued = AL10.alGetSourcei(alSource, AL10.AL_BUFFERS_QUEUED);
+                            while (queued-- > 0) {
+                                AL10.alSourceUnqueueBuffers(alSource);
+                            }
                         }
                         nextInitialBuffer = 0;
                     } catch (Throwable ignored) {}
@@ -222,15 +246,21 @@ public final class YouTubeAudioEngine {
         }
 
         void cleanupBackends() {
+            smoothedGain = 0.0f;
             synchronized (audioLock) {
                 if (line != null) {
                     try { line.close(); } catch (Throwable ignored) {}
                     line = null;
                 }
+            }
+            synchronized (OPENAL_LOCK) {
                 if (alSource != 0) {
                     try {
-                        AL10.alSourceStop(alSource);
-                        AL10.alDeleteSources(alSource);
+                        if (AL10.alIsSource(alSource)) {
+                            AL10.alSourcef(alSource, AL10.AL_GAIN, 0.0f);
+                            AL10.alSourceStop(alSource);
+                            AL10.alDeleteSources(alSource);
+                        }
                         if (alBuffers != null) AL10.alDeleteBuffers(alBuffers);
                     } catch (Throwable ignored) {}
                     alSource = 0;
@@ -262,6 +292,7 @@ public final class YouTubeAudioEngine {
                 }
                 AL10.alSourcei(src, AL10.AL_SOURCE_RELATIVE, AL10.AL_TRUE);
                 AL10.alSource3f(src, AL10.AL_POSITION, 0f, 0f, 0f);
+                AL10.alSourcef(src, AL10.AL_GAIN, 0.0f);
                 alSource = src;
                 alBuffers = bufs;
                 openAlFailCount = 0;
@@ -297,11 +328,11 @@ public final class YouTubeAudioEngine {
         private void writeOpenAl(byte[] pcm, int sampleRate, int channels, long gen) throws InterruptedException {
             while (running && !destroyed && gen == playGeneration.get() && !paused) {
                 boolean ready;
-                synchronized (audioLock) {
+                synchronized (OPENAL_LOCK) {
                     if (!running || destroyed || gen != playGeneration.get() || paused) return;
                     ready = initOpenAl();
                     if (ready) {
-                        AL10.alSourcef(alSource, AL10.AL_GAIN, effectiveGain());
+                        AL10.alSourcef(alSource, AL10.AL_GAIN, stepSmoothedGain(0.03f));
                         int processed = AL10.alGetSourcei(alSource, AL10.AL_BUFFERS_PROCESSED);
                         if (processed > 0) {
                             int buf = AL10.alSourceUnqueueBuffers(alSource);
@@ -321,7 +352,7 @@ public final class YouTubeAudioEngine {
                     }
                 }
                 if (!openAlSupported) return;
-                Thread.sleep(ready ? 5 : 100);
+                Thread.sleep(ready ? 8 : 100);
             }
         }
 
@@ -362,7 +393,7 @@ public final class YouTubeAudioEngine {
                 localLine = line;
             }
             if (localLine == null) return;
-            float gain = effectiveGain();
+            float gain = stepSmoothedGain(0.05f);
             try {
                 if (gain < 0.999f) {
                     byte[] scaled = new byte[data.length];
@@ -759,35 +790,52 @@ public final class YouTubeAudioEngine {
                     boolean bigEndian = pcmFormat.isBigEndian();
                     LOGGER.info("Pure-Java [{}] AAC playback started for {} ({} Hz, {} ch)", ch.key, videoId, sampleRate, outChannels);
 
-                    byte[] buf = new byte[4096];
+                    int frameSize = Math.max(2, outChannels * 2);
+                    int targetChunkBytes = 16384 - (16384 % frameSize);
+                    byte[] buf = new byte[targetChunkBytes];
+                    int carry = 0;
                     SyncStatePayload latest = ch.sync;
                     long liveTargetPosMs = (latest != null)
                             ? (latest.paused() ? latest.positionMs() : latest.positionMs() + Math.clamp(System.currentTimeMillis() - latest.serverEpochMs(), 0L, 10000L))
                             : initialTargetPosMs;
                     double decodedMs = 0.0;
-                    int read;
-                    while (running && !ch.destroyed && gen == ch.playGeneration.get() && (read = pcmStream.read(buf, 0, buf.length)) != -1) {
+                    while (running && !ch.destroyed && gen == ch.playGeneration.get()) {
                         while (running && !ch.destroyed && gen == ch.playGeneration.get() && ch.paused) {
                             Thread.sleep(30);
                         }
                         if (!running || ch.destroyed || gen != ch.playGeneration.get()) break;
-                        if (read <= 0) continue;
 
-                        double chunkMs = (read / (outChannels * 2.0)) * 1000.0 / Math.max(1, sampleRate);
-                        decodedMs += chunkMs;
-                        if (decodedMs < liveTargetPosMs) {
-                            continue;
+                        int total = carry;
+                        boolean eof = false;
+                        while (total < buf.length) {
+                            int r = pcmStream.read(buf, total, buf.length - total);
+                            if (r == -1) {
+                                eof = true;
+                                break;
+                            }
+                            if (r > 0) total += r;
                         }
-
-                        byte[] chunk = (read == buf.length) ? Arrays.copyOf(buf, buf.length) : Arrays.copyOf(buf, read);
-                        if (bigEndian) {
-                            for (int i = 0; i + 1 < chunk.length; i += 2) {
-                                byte tmp = chunk[i];
-                                chunk[i] = chunk[i + 1];
-                                chunk[i + 1] = tmp;
+                        int aligned = total - (total % frameSize);
+                        if (aligned > 0) {
+                            double chunkMs = (aligned / (double) frameSize) * 1000.0 / Math.max(1, sampleRate);
+                            decodedMs += chunkMs;
+                            if (decodedMs >= liveTargetPosMs) {
+                                byte[] chunk = Arrays.copyOf(buf, aligned);
+                                if (bigEndian) {
+                                    for (int i = 0; i + 1 < chunk.length; i += 2) {
+                                        byte tmp = chunk[i];
+                                        chunk[i] = chunk[i + 1];
+                                        chunk[i + 1] = tmp;
+                                    }
+                                }
+                                ch.writePcm(chunk, sampleRate, outChannels, gen);
                             }
                         }
-                        ch.writePcm(chunk, sampleRate, outChannels, gen);
+                        carry = total - aligned;
+                        if (carry > 0) {
+                            System.arraycopy(buf, aligned, buf, 0, carry);
+                        }
+                        if (eof) break;
                     }
                     if (running && gen == ch.playGeneration.get()) {
                         ch.pureJavaFinished = true;
@@ -1089,7 +1137,8 @@ public final class YouTubeAudioEngine {
         }
         BlockPos pos = ch.speakerPos;
         double dist = Math.sqrt(mc.player.distanceToSqr(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5));
-        ch.spatialGain = (float) Math.clamp(1.0 - (dist / 28.0), 0.0, 1.0);
+        double norm = Math.clamp(1.0 - (dist / 28.0), 0.0, 1.0);
+        ch.spatialGain = (float) (norm * norm);
     }
 
     public static void tickClient() {
@@ -1122,10 +1171,20 @@ public final class YouTubeAudioEngine {
                 ch.spatialGain = 1.0f;
             }
 
-            ch.updateOpenAlGain();
             if (ch.sync != null && ch.sync.hasTrack() && !ch.paused && ch.effectiveGain() > 0.001f) {
                 anyUnmutedPlaying = true;
             }
+        }
+
+        float totalRawGain = 0f;
+        for (AudioChannel ch : CHANNELS.values()) {
+            if (ch.sync != null && ch.sync.hasTrack() && !ch.paused) {
+                totalRawGain += ch.effectiveGain();
+            }
+        }
+        mixHeadroomScale = (totalRawGain > 1.0f) ? (1.0f / totalRawGain) : 1.0f;
+        for (AudioChannel ch : CHANNELS.values()) {
+            ch.updateOpenAlGain();
         }
 
         clientTickCounter++;
