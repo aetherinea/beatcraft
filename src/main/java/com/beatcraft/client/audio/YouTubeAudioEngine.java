@@ -1,5 +1,6 @@
 package com.beatcraft.client.audio;
 
+import com.beatcraft.network.BeatCraftPayloads.JamStatePayload;
 import com.beatcraft.network.BeatCraftPayloads.PlayMode;
 import com.beatcraft.network.BeatCraftPayloads.SyncStatePayload;
 import com.beatcraft.network.BeatCraftPayloads.TrackInfo;
@@ -62,7 +63,6 @@ public final class YouTubeAudioEngine {
     private static final Map<PlayMode, SyncStatePayload> viewSyncByMode = new EnumMap<>(PlayMode.class);
     private static volatile JamStatePayload latestJamState = null;
     private static volatile float spatialGain = 1.0f;
-    private static boolean wasMutingVanillaMusic = false;
 
     private YouTubeAudioEngine() {}
 
@@ -197,12 +197,6 @@ public final class YouTubeAudioEngine {
         if (shouldMuteVanilla) {
             mc.getMusicManager().stopPlaying();
             mc.getSoundManager().stop(null, SoundSource.MUSIC);
-            mc.getSoundManager().updateSourceVolume(SoundSource.MUSIC, 0.0f);
-            wasMutingVanillaMusic = true;
-        } else if (wasMutingVanillaMusic) {
-            float userMusicVol = mc.options.getSoundSourceVolume(SoundSource.MUSIC);
-            mc.getSoundManager().updateSourceVolume(SoundSource.MUSIC, userMusicVol);
-            wasMutingVanillaMusic = false;
         }
 
         if (!shouldMuteVanilla) {
