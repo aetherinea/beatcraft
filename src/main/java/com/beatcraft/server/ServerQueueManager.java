@@ -42,6 +42,8 @@ public final class ServerQueueManager {
     private static final Logger LOGGER = LoggerFactory.getLogger("BeatCraft");
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
     private static Path statePath = null;
+    private static Path metricsPath = null;
+    private static String lastMetricsSignature = "";
 
     private static final double MAX_SPEAKER_INTERACT_DIST_SQ = 64.0;
     private static final long SEARCH_COOLDOWN_MS = 1000L;
@@ -141,6 +143,7 @@ public final class ServerQueueManager {
 
     public static void init(MinecraftServer server) {
         statePath = server.getWorldPath(LevelResource.ROOT).resolve("beatcraft-state.json");
+        metricsPath = server.getWorldPath(LevelResource.ROOT).resolve("beatcraft-metrics.json");
         initialized = true;
         tickCounter = 0;
         if (resolverPool == null || resolverPool.isShutdown()) {
@@ -208,6 +211,8 @@ public final class ServerQueueManager {
         GLOBAL_ROOM.startedEpochMs = 0L;
         GLOBAL_ROOM.pausedPositionMs = 0L;
         statePath = null;
+        metricsPath = null;
+        lastMetricsSignature = "";
     }
 
     private static TrackInfo normalizeTrack(TrackInfo t) {
@@ -292,9 +297,58 @@ public final class ServerQueueManager {
             } catch (IOException atomicEx) {
                 Files.move(tmp, statePath, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
             }
+            writeMetrics(true);
         } catch (IOException e) {
             LOGGER.error("Failed to save beatcraft-state.json", e);
         }
+    }
+
+    private static void writeMetrics(boolean force) {
+        if (metricsPath == null) return;
+        try {
+            int activePlaying = 0;
+            int pausedCount = 0;
+            List<Map<String, Object>> speakers = new ArrayList<>();
+            StringBuilder sig = new StringBuilder();
+            for (var entry : SPEAKER_ROOMS.entrySet()) {
+                SpeakerKey key = entry.getKey();
+                QueueRoom room = entry.getValue();
+                boolean playing = room.current != null && !room.paused;
+                if (playing) activePlaying++;
+                else if (room.current != null) pausedCount++;
+                Map<String, Object> item = new LinkedHashMap<>();
+                item.put("dimension", key.dimension().identifier().toString());
+                item.put("x", key.pos().getX());
+                item.put("y", key.pos().getY());
+                item.put("z", key.pos().getZ());
+                item.put("playing", playing);
+                item.put("videoId", room.current != null ? room.current.videoId() : "");
+                item.put("title", room.current != null ? room.current.title() : "");
+                item.put("listeners", room.activeListeners.size());
+                speakers.add(item);
+                sig.append(key.pos().asLong()).append(':').append(playing).append(':')
+                   .append(room.activeListeners.size()).append(';');
+            }
+            String sigStr = sig.toString();
+            if (!force && sigStr.equals(lastMetricsSignature)) return;
+            lastMetricsSignature = sigStr;
+
+            Map<String, Object> metrics = new LinkedHashMap<>();
+            metrics.put("updatedAt", java.time.Instant.now().toString());
+            metrics.put("totalJukeboxes", SPEAKER_ROOMS.size());
+            metrics.put("activePlayingJukeboxes", activePlaying);
+            metrics.put("pausedJukeboxes", pausedCount);
+            metrics.put("jukeboxes", speakers);
+
+            Files.createDirectories(metricsPath.getParent());
+            Path tmp = metricsPath.resolveSibling("beatcraft-metrics.json.tmp");
+            Files.writeString(tmp, GSON.toJson(metrics));
+            try {
+                Files.move(tmp, metricsPath, java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+            } catch (IOException atomicEx) {
+                Files.move(tmp, metricsPath, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (IOException ignored) {}
     }
 
     private static void loadState() {
@@ -393,7 +447,7 @@ public final class ServerQueueManager {
 
     private static void syncNearbySpeakersForPlayer(ServerPlayer player, MinecraftServer server) {
         UUID pid = player.getUUID();
-        double maxDistSq = Math.pow(ServerConfig.get().speakerRangeBlocks + 2, 2);
+        double maxDistSq = Math.pow(Math.max(ServerConfig.get().speakerRangeBlocks + 2, 45), 2);
         ResourceKey<Level> playerDim = player.level().dimension();
         ServerLevel playerLevel = server.getLevel(playerDim);
         boolean globalSub = GLOBAL_SUBSCRIBERS.contains(pid);
@@ -1073,7 +1127,7 @@ public final class ServerQueueManager {
             checkAdvance(s.room, PlayMode.JAM, Level.OVERWORLD, BlockPos.ZERO, host, server);
         }
 
-        double speakerRangeSq = Math.pow(ServerConfig.get().speakerRangeBlocks + 2, 2);
+        double speakerRangeSq = Math.pow(Math.max(ServerConfig.get().speakerRangeBlocks + 2, 45), 2);
         var it = SPEAKER_ROOMS.entrySet().iterator();
         while (it.hasNext()) {
             var entry = it.next();
@@ -1151,6 +1205,9 @@ public final class ServerQueueManager {
             }
         }
 
+        if (tickCounter % 100 == 0) {
+            writeMetrics(false);
+        }
         if (stateDirty) {
             saveState();
         }
@@ -1215,8 +1272,8 @@ public final class ServerQueueManager {
                 }
             }
         } else if (mode == PlayMode.SPEAKER) {
-            int extra = (room.current != null) ? 2 : 10;
-            double maxDistSq = Math.pow(ServerConfig.get().speakerRangeBlocks + extra, 2);
+            int baseRadius = Math.max(ServerConfig.get().speakerRangeBlocks + 2, 45);
+            double maxDistSq = Math.pow((room.current != null) ? baseRadius : baseRadius + 8, 2);
             for (ServerPlayer p : server.getPlayerList().getPlayers()) {
                 if (ModCheckHandler.isModded(p.getUUID())
                         && p.level().dimension().equals(dim)

@@ -614,7 +614,7 @@ public final class YouTubeAudioEngine {
             if (mc.player == null || mc.level == null) return;
             double distSq = mc.player.distanceToSqr(
                     sync.speakerPos().getX() + 0.5, sync.speakerPos().getY() + 0.5, sync.speakerPos().getZ() + 0.5);
-            if (distSq > 36.0 * 36.0 && !CHANNELS.containsKey(channelKey)) {
+            if (distSq > 46.0 * 46.0 && !CHANNELS.containsKey(channelKey)) {
                 return;
             }
         }
@@ -1160,7 +1160,7 @@ public final class YouTubeAudioEngine {
                     continue;
                 }
                 double distSq = mc.player.distanceToSqr(ch.speakerPos.getX() + 0.5, ch.speakerPos.getY() + 0.5, ch.speakerPos.getZ() + 0.5);
-                if (distSq > 40.0 * 40.0) {
+                if (distSq > 50.0 * 50.0) {
                     speakerViewSync.remove(ch.key);
                     ch.destroy();
                     it.remove();
