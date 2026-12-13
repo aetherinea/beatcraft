@@ -3,6 +3,7 @@ package com.beatcraft.client;
 import com.beatcraft.client.audio.YouTubeAudioEngine;
 import com.beatcraft.client.ui.BeatCraftScreen;
 import com.beatcraft.client.ui.NowPlayingHud;
+import com.beatcraft.client.ui.SpeakerScreen;
 import com.beatcraft.network.BeatCraftPayloads.*;
 import com.mojang.blaze3d.platform.InputConstants;
 import net.fabricmc.api.ClientModInitializer;
@@ -34,7 +35,7 @@ public class BeatCraftClient implements ClientModInitializer {
         ));
 
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) ->
-                ClientPlayNetworking.send(new ClientHelloPayload("0.3.0"))
+                ClientPlayNetworking.send(new ClientHelloPayload("0.6.0"))
         );
 
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) ->
@@ -49,6 +50,10 @@ public class BeatCraftClient implements ClientModInitializer {
                 context.client().execute(() -> YouTubeAudioEngine.applySync(payload))
         );
 
+        ClientPlayNetworking.registerGlobalReceiver(JamStatePayload.TYPE, (payload, context) ->
+                context.client().execute(() -> YouTubeAudioEngine.setLatestJamState(payload))
+        );
+
         ClientPlayNetworking.registerGlobalReceiver(SearchResultsPayload.TYPE, (payload, context) ->
                 context.client().execute(() -> YouTubeAudioEngine.setSearchResults(payload.results()))
         );
@@ -56,14 +61,19 @@ public class BeatCraftClient implements ClientModInitializer {
         ClientPlayNetworking.registerGlobalReceiver(OpenMenuPayload.TYPE, (payload, context) ->
                 context.client().execute(() -> {
                     int idx = Math.clamp(payload.modeOrdinal(), 0, PlayMode.values().length - 1);
-                    context.client().gui.setScreen(new BeatCraftScreen(PlayMode.values()[idx], payload.speakerPos()));
+                    PlayMode mode = PlayMode.values()[idx];
+                    if (mode == PlayMode.SPEAKER) {
+                        context.client().gui.setScreen(new SpeakerScreen(payload.speakerPos()));
+                    } else {
+                        context.client().gui.setScreen(new BeatCraftScreen(mode));
+                    }
                 })
         );
 
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
             YouTubeAudioEngine.tickClient();
             while (openMenuKey.consumeClick()) {
-                client.gui.setScreen(new BeatCraftScreen(PlayMode.PERSONAL, BlockPos.ZERO));
+                client.gui.setScreen(new BeatCraftScreen(PlayMode.PERSONAL));
             }
         });
 

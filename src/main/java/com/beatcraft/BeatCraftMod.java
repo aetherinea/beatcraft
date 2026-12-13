@@ -12,9 +12,11 @@ import net.fabricmc.fabric.api.event.player.UseBlockCallback;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
 import net.minecraft.commands.Commands;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.component.DataComponents;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.Blocks;
 
 public class BeatCraftMod implements ModInitializer {
@@ -28,11 +30,17 @@ public class BeatCraftMod implements ModInitializer {
         ServerQueueManager.registerNetworking();
         ModCheckHandler.register();
 
-        // Shift + Right-Click any Jukebox to open it as a 3D BeatCraft Speaker
+        // Right-click any Jukebox to open the dedicated Jukebox Speaker menu
+        // (If holding a vanilla music disc without sneaking, let vanilla Jukebox handle it)
         UseBlockCallback.EVENT.register((player, world, hand, hitResult) -> {
-            if (!world.isClientSide() && hand == InteractionHand.MAIN_HAND && player.isShiftKeyDown()) {
+            if (!world.isClientSide() && hand == InteractionHand.MAIN_HAND) {
                 BlockPos pos = hitResult.getBlockPos();
                 if (world.getBlockState(pos).is(Blocks.JUKEBOX) && player instanceof ServerPlayer sp) {
+                    ItemStack held = player.getItemInHand(hand);
+                    if (held.has(DataComponents.JUKEBOX_PLAYABLE) && !player.isShiftKeyDown()) {
+                        return InteractionResult.PASS;
+                    }
+                    ServerQueueManager.syncSpeakerToPlayer(sp, pos);
                     ServerPlayNetworking.send(sp, new BeatCraftPayloads.OpenMenuPayload(
                             BeatCraftPayloads.PlayMode.SPEAKER.ordinal(), pos));
                     return InteractionResult.SUCCESS;

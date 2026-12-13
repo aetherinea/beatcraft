@@ -2,11 +2,7 @@ package com.beatcraft.server;
 
 import com.beatcraft.config.ServerConfig;
 import com.beatcraft.network.BeatCraftPayloads;
-import com.beatcraft.network.BeatCraftPayloads.ControlAction;
-import com.beatcraft.network.BeatCraftPayloads.PlayMode;
-import com.beatcraft.network.BeatCraftPayloads.SearchResultsPayload;
-import com.beatcraft.network.BeatCraftPayloads.SyncStatePayload;
-import com.beatcraft.network.BeatCraftPayloads.TrackInfo;
+import com.beatcraft.network.BeatCraftPayloads.*;
 import com.sedmelluq.discord.lavaplayer.player.AudioLoadResultHandler;
 import com.sedmelluq.discord.lavaplayer.player.AudioPlayerManager;
 import com.sedmelluq.discord.lavaplayer.player.DefaultAudioPlayerManager;
@@ -14,8 +10,11 @@ import com.sedmelluq.discord.lavaplayer.tools.FriendlyException;
 import com.sedmelluq.discord.lavaplayer.track.AudioPlaylist;
 import com.sedmelluq.discord.lavaplayer.track.AudioTrack;
 import dev.lavalink.youtube.YoutubeAudioSourceManager;
+import dev.lavalink.youtube.YoutubeSourceOptions;
+import dev.lavalink.youtube.clients.*;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
 import net.minecraft.core.BlockPos;
+import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
@@ -31,8 +30,9 @@ import java.util.concurrent.*;
 
 public final class ServerQueueManager {
     private static final double MAX_SPEAKER_INTERACT_DIST_SQ = 64.0;
-    private static final long SEARCH_COOLDOWN_MS = 1200L;
-    private static final long CONTROL_COOLDOWN_MS = 200L;
+    private static final long SEARCH_COOLDOWN_MS = 1000L;
+    private static final long CONTROL_COOLDOWN_MS = 150L;
+    private static final UUID ZERO_UUID = new UUID(0L, 0L);
 
     private static final Set<String> ALLOWED_YT_HOSTS = Set.of(
             "youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"
@@ -58,9 +58,29 @@ public final class ServerQueueManager {
         }
     }
 
+    private static final class JamSession {
+        final UUID id = UUID.randomUUID();
+        final UUID hostId;
+        final String hostName;
+        final String name;
+        final Set<UUID> members = new LinkedHashSet<>();
+        final Set<UUID> pendingRequests = new LinkedHashSet<>();
+        final QueueRoom room = new QueueRoom();
+
+        JamSession(UUID hostId, String hostName, String name) {
+            this.hostId = hostId;
+            this.hostName = hostName;
+            this.name = name;
+            this.members.add(hostId);
+        }
+    }
+
     private static final QueueRoom GLOBAL_ROOM = new QueueRoom();
     private static final Map<UUID, QueueRoom> PERSONAL_ROOMS = new HashMap<>();
     private static final Map<SpeakerKey, QueueRoom> SPEAKER_ROOMS = new HashMap<>();
+    private static final Map<UUID, JamSession> JAM_SESSIONS = new LinkedHashMap<>();
+    private static final Map<UUID, UUID> PLAYER_JAM = new HashMap<>();
+    private static final Map<UUID, PlayMode> PLAYER_ACTIVE_CHANNEL = new HashMap<>();
     private static final Set<UUID> GLOBAL_SUBSCRIBERS = new HashSet<>();
     private static final Map<UUID, Long> LAST_SEARCH_MS = new HashMap<>();
     private static final Map<UUID, Long> LAST_CONTROL_MS = new HashMap<>();
@@ -79,7 +99,11 @@ public final class ServerQueueManager {
                 new ThreadPoolExecutor.AbortPolicy()
         );
         playerManager = new DefaultAudioPlayerManager();
-        playerManager.registerSourceManager(new YoutubeAudioSourceManager());
+        playerManager.registerSourceManager(new YoutubeAudioSourceManager(
+                new YoutubeSourceOptions().setAllowSearch(true),
+                new Ios(), new MWeb(), new TvHtml5Simply(), new AndroidVr(),
+                new WebEmbedded(), new Web(), new Music()
+        ));
     }
 
     public static void shutdown() {
@@ -87,6 +111,9 @@ public final class ServerQueueManager {
         if (playerManager != null) playerManager.shutdown();
         PERSONAL_ROOMS.clear();
         SPEAKER_ROOMS.clear();
+        JAM_SESSIONS.clear();
+        PLAYER_JAM.clear();
+        PLAYER_ACTIVE_CHANNEL.clear();
         GLOBAL_SUBSCRIBERS.clear();
         LAST_SEARCH_MS.clear();
         LAST_CONTROL_MS.clear();
@@ -97,12 +124,34 @@ public final class ServerQueueManager {
     public static void onPlayerDisconnect(UUID playerId) {
         PERSONAL_ROOMS.remove(playerId);
         GLOBAL_SUBSCRIBERS.remove(playerId);
+        PLAYER_ACTIVE_CHANNEL.remove(playerId);
         LAST_SEARCH_MS.remove(playerId);
         LAST_CONTROL_MS.remove(playerId);
+
+        UUID sid = PLAYER_JAM.remove(playerId);
+        if (sid != null) {
+            JamSession session = JAM_SESSIONS.get(sid);
+            if (session != null) {
+                session.members.remove(playerId);
+                session.pendingRequests.remove(playerId);
+                if (session.hostId.equals(playerId)) {
+                    for (UUID m : session.members) PLAYER_JAM.remove(m);
+                    JAM_SESSIONS.remove(sid);
+                }
+            }
+        }
+        for (JamSession s : JAM_SESSIONS.values()) {
+            s.pendingRequests.remove(playerId);
+        }
+    }
+
+    public static void syncSpeakerToPlayer(ServerPlayer player, BlockPos pos) {
+        QueueRoom room = SPEAKER_ROOMS.computeIfAbsent(new SpeakerKey(player.level().dimension(), pos), k -> new QueueRoom());
+        sendSync(player, buildPayload(PlayMode.SPEAKER, pos, false, room), GLOBAL_SUBSCRIBERS.contains(player.getUUID()));
     }
 
     public static void registerNetworking() {
-        ServerPlayNetworking.registerGlobalReceiver(BeatCraftPayloads.SearchRequestPayload.TYPE, (payload, context) ->
+        ServerPlayNetworking.registerGlobalReceiver(SearchRequestPayload.TYPE, (payload, context) ->
                 context.server().execute(() -> {
                     ServerPlayer player = context.player();
                     int modeIdx = payload.modeOrdinal();
@@ -111,6 +160,7 @@ public final class ServerQueueManager {
 
                     if (mode == PlayMode.GLOBAL && !canControlGlobal(player)) return;
                     if (mode == PlayMode.SPEAKER && !isValidSpeakerInteraction(player, payload.speakerPos())) return;
+                    if (mode == PlayMode.JAM && !PLAYER_JAM.containsKey(player.getUUID())) return;
 
                     long now = System.currentTimeMillis();
                     Long prev = LAST_SEARCH_MS.get(player.getUUID());
@@ -136,8 +186,8 @@ public final class ServerQueueManager {
                                 TrackInfo info = toInfo(track);
                                 context.server().execute(() -> {
                                     if (player.hasDisconnected()) return;
-                                    if (payload.enqueueFirst()) {
-                                        enqueue(player, mode, dim, speakerPos, info, context.server());
+                                    if (payload.enqueue()) {
+                                        enqueue(player, mode, dim, speakerPos, info, payload.playNow(), context.server());
                                     } else {
                                         ServerPlayNetworking.send(player, new SearchResultsPayload(List.of(info)));
                                     }
@@ -149,8 +199,8 @@ public final class ServerQueueManager {
                                 List<TrackInfo> list = playlist.getTracks().stream().limit(8).map(ServerQueueManager::toInfo).toList();
                                 context.server().execute(() -> {
                                     if (player.hasDisconnected()) return;
-                                    if (payload.enqueueFirst() && !list.isEmpty()) {
-                                        enqueue(player, mode, dim, speakerPos, list.get(0), context.server());
+                                    if (payload.enqueue() && !list.isEmpty()) {
+                                        enqueue(player, mode, dim, speakerPos, list.get(0), payload.playNow(), context.server());
                                     } else {
                                         ServerPlayNetworking.send(player, new SearchResultsPayload(list));
                                     }
@@ -177,7 +227,7 @@ public final class ServerQueueManager {
                 })
         );
 
-        ServerPlayNetworking.registerGlobalReceiver(BeatCraftPayloads.ControlActionPayload.TYPE, (payload, context) ->
+        ServerPlayNetworking.registerGlobalReceiver(ControlActionPayload.TYPE, (payload, context) ->
                 context.server().execute(() -> {
                     ServerPlayer player = context.player();
                     int modeIdx = payload.modeOrdinal();
@@ -195,6 +245,160 @@ public final class ServerQueueManager {
                     handleControl(player, mode, player.level().dimension(), payload.speakerPos(), action, payload.indexArg(), context.server());
                 })
         );
+
+        ServerPlayNetworking.registerGlobalReceiver(JamActionPayload.TYPE, (payload, context) ->
+                context.server().execute(() -> {
+                    int idx = payload.actionOrdinal();
+                    if (idx < 0 || idx >= JamAction.values().length) return;
+                    handleJamAction(context.player(), JamAction.values()[idx], payload.targetId(), payload.textArg(), context.server());
+                })
+        );
+    }
+
+    private static void handleJamAction(ServerPlayer player, JamAction action, UUID targetId, String textArg, MinecraftServer server) {
+        UUID pid = player.getUUID();
+        switch (action) {
+            case REQUEST_LIST -> sendJamState(player, server);
+            case CREATE -> {
+                leaveCurrentJam(player, server);
+                String name = (textArg != null && !textArg.isBlank())
+                        ? textArg.trim()
+                        : player.getName().getString() + "'s Jam";
+                JamSession session = new JamSession(pid, player.getName().getString(), name);
+                JAM_SESSIONS.put(session.id, session);
+                PLAYER_JAM.put(pid, session.id);
+                PLAYER_ACTIVE_CHANNEL.put(pid, PlayMode.JAM);
+                GLOBAL_SUBSCRIBERS.remove(pid);
+                broadcastJamList(server);
+                sendSync(player, buildPayload(PlayMode.JAM, BlockPos.ZERO, true, session.room), false);
+            }
+            case LEAVE -> {
+                leaveCurrentJam(player, server);
+                if (PLAYER_ACTIVE_CHANNEL.get(pid) == PlayMode.JAM) {
+                    PLAYER_ACTIVE_CHANNEL.put(pid, PlayMode.PERSONAL);
+                    QueueRoom pRoom = PERSONAL_ROOMS.computeIfAbsent(pid, k -> new QueueRoom());
+                    sendSync(player, buildPayload(PlayMode.PERSONAL, BlockPos.ZERO, true, pRoom), false);
+                }
+                broadcastJamList(server);
+            }
+            case REQUEST_JOIN -> {
+                JamSession target = JAM_SESSIONS.get(targetId);
+                if (target == null || target.members.contains(pid)) return;
+                target.pendingRequests.add(pid);
+                ServerPlayer host = server.getPlayerList().getPlayer(target.hostId);
+                if (host != null) {
+                    host.sendSystemMessage(Component.literal("[BeatCraft] " + player.getName().getString()
+                            + " wants to join your Jam Session! Open BeatCraft (M) -> Jam tab to Accept or Deny."));
+                    sendJamState(host, server);
+                }
+                sendJamState(player, server);
+            }
+            case ACCEPT_REQUEST -> {
+                UUID sid = PLAYER_JAM.get(pid);
+                if (sid == null) return;
+                JamSession session = JAM_SESSIONS.get(sid);
+                if (session == null || !session.hostId.equals(pid)) return;
+                if (!session.pendingRequests.remove(targetId)) return;
+
+                ServerPlayer joiner = server.getPlayerList().getPlayer(targetId);
+                if (joiner != null) {
+                    leaveCurrentJam(joiner, server);
+                    session.members.add(targetId);
+                    PLAYER_JAM.put(targetId, session.id);
+                    PLAYER_ACTIVE_CHANNEL.put(targetId, PlayMode.JAM);
+                    GLOBAL_SUBSCRIBERS.remove(targetId);
+                    joiner.sendSystemMessage(Component.literal("[BeatCraft] You joined " + session.name + "!"));
+                    sendSync(joiner, buildPayload(PlayMode.JAM, BlockPos.ZERO, true, session.room), false);
+                }
+                broadcastJamList(server);
+            }
+            case DENY_REQUEST -> {
+                UUID sid = PLAYER_JAM.get(pid);
+                if (sid == null) return;
+                JamSession session = JAM_SESSIONS.get(sid);
+                if (session == null || !session.hostId.equals(pid)) return;
+                if (session.pendingRequests.remove(targetId)) {
+                    ServerPlayer req = server.getPlayerList().getPlayer(targetId);
+                    if (req != null) {
+                        req.sendSystemMessage(Component.literal("[BeatCraft] Your request to join " + session.name + " was declined."));
+                    }
+                    sendJamState(player, server);
+                }
+            }
+        }
+    }
+
+    private static void leaveCurrentJam(ServerPlayer player, MinecraftServer server) {
+        UUID pid = player.getUUID();
+        UUID sid = PLAYER_JAM.remove(pid);
+        if (sid == null) return;
+        JamSession session = JAM_SESSIONS.get(sid);
+        if (session == null) return;
+
+        session.members.remove(pid);
+        if (session.hostId.equals(pid)) {
+            for (UUID memberId : new ArrayList<>(session.members)) {
+                PLAYER_JAM.remove(memberId);
+                ServerPlayer member = server.getPlayerList().getPlayer(memberId);
+                if (member != null) {
+                    member.sendSystemMessage(Component.literal("[BeatCraft] " + session.name + " was disbanded by the host."));
+                    if (PLAYER_ACTIVE_CHANNEL.get(memberId) == PlayMode.JAM) {
+                        PLAYER_ACTIVE_CHANNEL.put(memberId, PlayMode.PERSONAL);
+                        QueueRoom pRoom = PERSONAL_ROOMS.computeIfAbsent(memberId, k -> new QueueRoom());
+                        sendSync(member, buildPayload(PlayMode.PERSONAL, BlockPos.ZERO, true, pRoom), false);
+                    }
+                }
+            }
+            JAM_SESSIONS.remove(sid);
+        }
+    }
+
+    private static void broadcastJamList(MinecraftServer server) {
+        for (ServerPlayer p : server.getPlayerList().getPlayers()) {
+            if (ModCheckHandler.isModded(p.getUUID())) {
+                sendJamState(p, server);
+            }
+        }
+    }
+
+    private static void sendJamState(ServerPlayer player, MinecraftServer server) {
+        if (player.hasDisconnected()) return;
+        UUID pid = player.getUUID();
+        UUID sid = PLAYER_JAM.get(pid);
+        JamSession mine = sid != null ? JAM_SESSIONS.get(sid) : null;
+
+        boolean inSession = mine != null;
+        boolean isHost = mine != null && mine.hostId.equals(pid);
+        List<JamMemberInfo> members = new ArrayList<>();
+        List<JamMemberInfo> pending = new ArrayList<>();
+        if (mine != null) {
+            for (UUID m : mine.members) {
+                ServerPlayer mp = server.getPlayerList().getPlayer(m);
+                members.add(new JamMemberInfo(m, mp != null ? mp.getName().getString() : "Player"));
+            }
+            if (isHost) {
+                for (UUID r : mine.pendingRequests) {
+                    ServerPlayer rp = server.getPlayerList().getPlayer(r);
+                    if (rp != null) pending.add(new JamMemberInfo(r, rp.getName().getString()));
+                }
+            }
+        }
+
+        List<JamSessionSummary> avail = new ArrayList<>();
+        for (JamSession s : JAM_SESSIONS.values()) {
+            avail.add(new JamSessionSummary(s.id, s.name, s.hostName, s.members.size(), s.pendingRequests.contains(pid)));
+        }
+
+        ServerPlayNetworking.send(player, new JamStatePayload(
+                inSession,
+                isHost,
+                mine != null ? mine.id : ZERO_UUID,
+                mine != null ? mine.name : "",
+                mine != null ? mine.hostName : "",
+                members,
+                pending,
+                avail
+        ));
     }
 
     private static String sanitizeIdentifier(String raw) {
@@ -202,12 +406,8 @@ public final class ServerQueueManager {
             try {
                 URI uri = URI.create(raw);
                 String host = uri.getHost();
-                if (host == null || !ALLOWED_YT_HOSTS.contains(host.toLowerCase(Locale.ROOT))) {
-                    return null;
-                }
-                if (uri.getUserInfo() != null || uri.getPort() != -1) {
-                    return null;
-                }
+                if (host == null || !ALLOWED_YT_HOSTS.contains(host.toLowerCase(Locale.ROOT))) return null;
+                if (uri.getUserInfo() != null || uri.getPort() != -1) return null;
                 return raw;
             } catch (IllegalArgumentException e) {
                 return null;
@@ -236,16 +436,23 @@ public final class ServerQueueManager {
         return switch (mode) {
             case PERSONAL -> PERSONAL_ROOMS.computeIfAbsent(playerId, k -> new QueueRoom());
             case GLOBAL -> GLOBAL_ROOM;
+            case JAM -> {
+                UUID sid = PLAYER_JAM.get(playerId);
+                JamSession s = sid != null ? JAM_SESSIONS.get(sid) : null;
+                yield s != null ? s.room : null;
+            }
             case SPEAKER -> SPEAKER_ROOMS.computeIfAbsent(new SpeakerKey(dim, speakerPos), k -> new QueueRoom());
         };
     }
 
-    private static void enqueue(ServerPlayer player, PlayMode mode, ResourceKey<Level> dim, BlockPos speakerPos, TrackInfo track, MinecraftServer server) {
+    private static void enqueue(ServerPlayer player, PlayMode mode, ResourceKey<Level> dim, BlockPos speakerPos, TrackInfo track, boolean playNow, MinecraftServer server) {
         if (mode == PlayMode.GLOBAL && !canControlGlobal(player)) return;
         if (mode == PlayMode.SPEAKER && !isValidSpeakerInteraction(player, speakerPos)) return;
 
         QueueRoom room = getRoom(player.getUUID(), mode, dim, speakerPos);
-        if (room.current == null) {
+        if (room == null) return;
+
+        if (playNow || room.current == null) {
             room.current = track;
             room.startedEpochMs = System.currentTimeMillis();
             room.paused = false;
@@ -253,17 +460,38 @@ public final class ServerQueueManager {
         } else if (room.queue.size() < ServerConfig.get().maxQueueSize) {
             room.queue.add(track);
         }
-        if (mode == PlayMode.GLOBAL) GLOBAL_SUBSCRIBERS.add(player.getUUID());
-        broadcastRoom(player, mode, dim, speakerPos, room, server);
+
+        if (mode == PlayMode.PERSONAL) {
+            PLAYER_ACTIVE_CHANNEL.put(player.getUUID(), PlayMode.PERSONAL);
+            GLOBAL_SUBSCRIBERS.remove(player.getUUID());
+        } else if (mode == PlayMode.GLOBAL) {
+            PLAYER_ACTIVE_CHANNEL.put(player.getUUID(), PlayMode.GLOBAL);
+            GLOBAL_SUBSCRIBERS.add(player.getUUID());
+        } else if (mode == PlayMode.JAM) {
+            PLAYER_ACTIVE_CHANNEL.put(player.getUUID(), PlayMode.JAM);
+            GLOBAL_SUBSCRIBERS.remove(player.getUUID());
+        }
+
+        broadcastRoom(player, mode, dim, speakerPos, room, true, server);
     }
 
     private static void handleControl(ServerPlayer player, PlayMode mode, ResourceKey<Level> dim, BlockPos speakerPos, ControlAction action, int idx, MinecraftServer server) {
+        if (action == ControlAction.REQUEST_SYNC) {
+            QueueRoom room = getRoom(player.getUUID(), mode, dim, speakerPos);
+            if (room != null) {
+                sendSync(player, buildPayload(mode, speakerPos, false, room), GLOBAL_SUBSCRIBERS.contains(player.getUUID()));
+            }
+            return;
+        }
+
         if (mode == PlayMode.GLOBAL && !canControlGlobal(player)) {
             if (action != ControlAction.JOIN_GLOBAL && action != ControlAction.LEAVE_GLOBAL) return;
         }
         if (mode == PlayMode.SPEAKER && !isValidSpeakerInteraction(player, speakerPos)) return;
 
         QueueRoom room = getRoom(player.getUUID(), mode, dim, speakerPos);
+        if (room == null) return;
+
         switch (action) {
             case PLAY_PAUSE -> {
                 if (room.current != null) {
@@ -286,10 +514,27 @@ public final class ServerQueueManager {
             case REMOVE_AT -> {
                 if (idx >= 0 && idx < room.queue.size()) room.queue.remove(idx);
             }
-            case JOIN_GLOBAL -> GLOBAL_SUBSCRIBERS.add(player.getUUID());
-            case LEAVE_GLOBAL -> GLOBAL_SUBSCRIBERS.remove(player.getUUID());
+            case MOVE_TOP -> {
+                if (idx > 0 && idx < room.queue.size()) {
+                    TrackInfo t = room.queue.remove(idx);
+                    room.queue.add(0, t);
+                }
+            }
+            case JOIN_GLOBAL -> {
+                GLOBAL_SUBSCRIBERS.add(player.getUUID());
+                PLAYER_ACTIVE_CHANNEL.put(player.getUUID(), PlayMode.GLOBAL);
+                sendSync(player, buildPayload(PlayMode.GLOBAL, BlockPos.ZERO, true, GLOBAL_ROOM), true);
+                return;
+            }
+            case LEAVE_GLOBAL -> {
+                GLOBAL_SUBSCRIBERS.remove(player.getUUID());
+                PLAYER_ACTIVE_CHANNEL.put(player.getUUID(), PlayMode.PERSONAL);
+                QueueRoom pRoom = PERSONAL_ROOMS.computeIfAbsent(player.getUUID(), k -> new QueueRoom());
+                sendSync(player, buildPayload(PlayMode.PERSONAL, BlockPos.ZERO, true, pRoom), false);
+                return;
+            }
         }
-        broadcastRoom(player, mode, dim, speakerPos, room, server);
+        broadcastRoom(player, mode, dim, speakerPos, room, true, server);
     }
 
     private static void advanceRoom(QueueRoom room) {
@@ -317,6 +562,10 @@ public final class ServerQueueManager {
             ServerPlayer p = server.getPlayerList().getPlayer(entry.getKey());
             if (p != null) checkAdvance(entry.getValue(), PlayMode.PERSONAL, p.level().dimension(), BlockPos.ZERO, p, server);
         }
+        for (JamSession s : JAM_SESSIONS.values()) {
+            ServerPlayer host = server.getPlayerList().getPlayer(s.hostId);
+            checkAdvance(s.room, PlayMode.JAM, Level.OVERWORLD, BlockPos.ZERO, host, server);
+        }
         var it = SPEAKER_ROOMS.entrySet().iterator();
         while (it.hasNext()) {
             var entry = it.next();
@@ -333,31 +582,55 @@ public final class ServerQueueManager {
     private static void checkAdvance(QueueRoom room, PlayMode mode, ResourceKey<Level> dim, BlockPos pos, ServerPlayer owner, MinecraftServer server) {
         if (room.current != null && !room.paused && room.currentPositionMs() >= room.current.durationMs()) {
             advanceRoom(room);
-            broadcastRoom(owner, mode, dim, pos, room, server);
+            broadcastRoom(owner, mode, dim, pos, room, true, server);
         }
     }
 
-    private static void broadcastRoom(ServerPlayer actor, PlayMode mode, ResourceKey<Level> dim, BlockPos speakerPos, QueueRoom room, MinecraftServer server) {
-        long now = System.currentTimeMillis();
-        SyncStatePayload base = new SyncStatePayload(
+    private static SyncStatePayload buildPayload(PlayMode mode, BlockPos speakerPos, boolean forPlayback, QueueRoom room) {
+        return new SyncStatePayload(
                 mode.ordinal(),
                 speakerPos,
+                forPlayback,
                 room.current != null,
                 room.current != null ? room.current : new TrackInfo("", "", "", 0L),
                 room.currentPositionMs(),
-                now,
+                System.currentTimeMillis(),
                 room.paused,
                 room.looping,
                 false,
                 List.copyOf(room.queue)
         );
+    }
+
+    private static void broadcastRoom(ServerPlayer actor, PlayMode mode, ResourceKey<Level> dim, BlockPos speakerPos, QueueRoom room, boolean forPlayback, MinecraftServer server) {
+        SyncStatePayload base = buildPayload(mode, speakerPos, forPlayback, room);
 
         if (mode == PlayMode.PERSONAL && actor != null) {
-            sendSync(actor, base, GLOBAL_SUBSCRIBERS.contains(actor.getUUID()));
+            boolean listen = PLAYER_ACTIVE_CHANNEL.getOrDefault(actor.getUUID(), PlayMode.PERSONAL) == PlayMode.PERSONAL;
+            sendSync(actor, withPlayback(base, listen), GLOBAL_SUBSCRIBERS.contains(actor.getUUID()));
         } else if (mode == PlayMode.GLOBAL) {
             for (ServerPlayer p : server.getPlayerList().getPlayers()) {
                 if (ModCheckHandler.isModded(p.getUUID())) {
-                    sendSync(p, base, GLOBAL_SUBSCRIBERS.contains(p.getUUID()));
+                    boolean sub = GLOBAL_SUBSCRIBERS.contains(p.getUUID());
+                    sendSync(p, withPlayback(base, sub), sub);
+                }
+            }
+        } else if (mode == PlayMode.JAM) {
+            UUID sid = actor != null ? PLAYER_JAM.get(actor.getUUID()) : null;
+            JamSession session = null;
+            if (sid != null) {
+                session = JAM_SESSIONS.get(sid);
+            } else {
+                for (JamSession s : JAM_SESSIONS.values()) {
+                    if (s.room == room) { session = s; break; }
+                }
+            }
+            if (session != null) {
+                for (UUID memberId : session.members) {
+                    ServerPlayer mp = server.getPlayerList().getPlayer(memberId);
+                    if (mp != null && ModCheckHandler.isModded(memberId)) {
+                        sendSync(mp, withPlayback(base, true), false);
+                    }
                 }
             }
         } else if (mode == PlayMode.SPEAKER) {
@@ -372,10 +645,17 @@ public final class ServerQueueManager {
         }
     }
 
+    private static SyncStatePayload withPlayback(SyncStatePayload s, boolean forPlayback) {
+        return new SyncStatePayload(
+                s.modeOrdinal(), s.speakerPos(), forPlayback, s.hasTrack(), s.currentTrack(),
+                s.positionMs(), s.serverEpochMs(), s.paused(), s.looping(), s.globalSubscribed(), s.queue()
+        );
+    }
+
     private static void sendSync(ServerPlayer player, SyncStatePayload s, boolean globalSub) {
         if (player.hasDisconnected()) return;
         ServerPlayNetworking.send(player, new SyncStatePayload(
-                s.modeOrdinal(), s.speakerPos(), s.hasTrack(), s.currentTrack(),
+                s.modeOrdinal(), s.speakerPos(), s.forPlayback(), s.hasTrack(), s.currentTrack(),
                 s.positionMs(), s.serverEpochMs(), s.paused(), s.looping(), globalSub, s.queue()
         ));
     }

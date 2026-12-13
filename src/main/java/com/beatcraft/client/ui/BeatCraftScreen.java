@@ -14,68 +14,87 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.util.Util;
 
 import java.util.List;
+import java.util.UUID;
 
 public class BeatCraftScreen extends Screen {
-    private PlayMode selectedMode;
-    private final BlockPos speakerPos;
+    private static final UUID ZERO_UUID = new UUID(0L, 0L);
 
+    private PlayMode selectedMode;
     private EditBox searchBox;
     private float tabSliderX = 0f;
     private boolean draggingVolume = false;
     private long lastFrameMs = Util.getMillis();
 
     private int panelX, panelY;
-    private final int panelW = 340, panelH = 228;
+    private final int panelW = 360, panelH = 246;
 
-    public BeatCraftScreen(PlayMode initialMode, BlockPos speakerPos) {
+    public BeatCraftScreen(PlayMode initialMode) {
         super(Component.literal("BeatCraft"));
-        this.selectedMode = initialMode;
-        this.speakerPos = speakerPos;
+        this.selectedMode = (initialMode == PlayMode.SPEAKER) ? PlayMode.PERSONAL : initialMode;
     }
 
     @Override
     protected void init() {
         panelX = (this.width - panelW) / 2;
         panelY = (this.height - panelH) / 2;
-        tabSliderX = panelX + 14 + selectedMode.ordinal() * 76f;
+        tabSliderX = panelX + 14 + selectedMode.ordinal() * 82f;
 
-        searchBox = new EditBox(this.font, panelX + 14, panelY + 46, panelW - 92, 18, Component.literal("Search YouTube or paste URL..."));
+        // 3 Tabs: Personal, Global, Jam (NO Speaker tab here!)
+        addRenderableWidget(Button.builder(Component.literal("Personal"), b -> switchTab(PlayMode.PERSONAL))
+                .bounds(panelX + 14, panelY + 14, 78, 18).build());
+        addRenderableWidget(Button.builder(Component.literal("Global"), b -> switchTab(PlayMode.GLOBAL))
+                .bounds(panelX + 96, panelY + 14, 78, 18).build());
+        addRenderableWidget(Button.builder(Component.literal("Jam"), b -> switchTab(PlayMode.JAM))
+                .bounds(panelX + 178, panelY + 14, 78, 18).build());
+
+        // Tune In / Leave button on right for Global
+        addRenderableWidget(Button.builder(Component.literal("Listen Global"), b -> {
+            SyncStatePayload active = YouTubeAudioEngine.getLatestSync();
+            boolean isGlobal = active != null && active.globalSubscribed();
+            sendControl(isGlobal ? ControlAction.LEAVE_GLOBAL : ControlAction.JOIN_GLOBAL, PlayMode.GLOBAL, -1);
+        }).bounds(panelX + 262, panelY + 14, 84, 18).build());
+
+        searchBox = new EditBox(this.font, panelX + 14, panelY + 42, panelW - 92, 18, Component.literal("Search YouTube or paste URL..."));
         searchBox.setMaxLength(256);
         searchBox.setHint(Component.literal("Search YouTube or paste URL..."));
         addRenderableWidget(searchBox);
 
-        addRenderableWidget(Button.builder(Component.literal("Search"), b -> sendSearch(false))
-                .bounds(panelX + panelW - 72, panelY + 45, 58, 20).build());
+        addRenderableWidget(Button.builder(Component.literal("Search"), b -> sendSearch())
+                .bounds(panelX + panelW - 72, panelY + 41, 58, 20).build());
 
-        addRenderableWidget(Button.builder(Component.literal("Personal"), b -> selectedMode = PlayMode.PERSONAL)
-                .bounds(panelX + 14, panelY + 18, 72, 18).build());
-        addRenderableWidget(Button.builder(Component.literal("Global"), b -> {
-            selectedMode = PlayMode.GLOBAL;
-            sendControl(ControlAction.JOIN_GLOBAL, -1);
-        }).bounds(panelX + 90, panelY + 18, 72, 18).build());
-        addRenderableWidget(Button.builder(Component.literal("Speaker"), b -> selectedMode = PlayMode.SPEAKER)
-                .bounds(panelX + 166, panelY + 18, 72, 18).build());
-
-        int ctrlY = panelY + panelH - 32;
-        addRenderableWidget(Button.builder(Component.literal("Play/Pause"), b -> sendControl(ControlAction.PLAY_PAUSE, -1))
+        int ctrlY = panelY + panelH - 30;
+        addRenderableWidget(Button.builder(Component.literal("Play/Pause"), b -> sendControl(ControlAction.PLAY_PAUSE, selectedMode, -1))
                 .bounds(panelX + 14, ctrlY, 68, 20).build());
-        addRenderableWidget(Button.builder(Component.literal("Skip"), b -> sendControl(ControlAction.SKIP, -1))
+        addRenderableWidget(Button.builder(Component.literal("Skip"), b -> sendControl(ControlAction.SKIP, selectedMode, -1))
                 .bounds(panelX + 86, ctrlY, 44, 20).build());
-        addRenderableWidget(Button.builder(Component.literal("Loop"), b -> sendControl(ControlAction.LOOP, -1))
+        addRenderableWidget(Button.builder(Component.literal("Loop"), b -> sendControl(ControlAction.LOOP, selectedMode, -1))
                 .bounds(panelX + 134, ctrlY, 44, 20).build());
-        addRenderableWidget(Button.builder(Component.literal("Clear"), b -> sendControl(ControlAction.CLEAR, -1))
+        addRenderableWidget(Button.builder(Component.literal("Clear"), b -> sendControl(ControlAction.CLEAR, selectedMode, -1))
                 .bounds(panelX + 182, ctrlY, 44, 20).build());
+
+        // Request initial sync without interrupting active playback
+        sendControl(ControlAction.REQUEST_SYNC, selectedMode, -1);
+        ClientPlayNetworking.send(new JamActionPayload(JamAction.REQUEST_LIST.ordinal(), ZERO_UUID, ""));
     }
 
-    private void sendSearch(boolean enqueueFirst) {
-        String q = searchBox.getValue().trim();
-        if (!q.isEmpty()) {
-            ClientPlayNetworking.send(new SearchRequestPayload(q, enqueueFirst, selectedMode.ordinal(), speakerPos));
+    private void switchTab(PlayMode mode) {
+        selectedMode = mode;
+        YouTubeAudioEngine.setSearchResults(List.of());
+        sendControl(ControlAction.REQUEST_SYNC, mode, -1);
+        if (mode == PlayMode.JAM) {
+            ClientPlayNetworking.send(new JamActionPayload(JamAction.REQUEST_LIST.ordinal(), ZERO_UUID, ""));
         }
     }
 
-    private void sendControl(ControlAction action, int idx) {
-        ClientPlayNetworking.send(new ControlActionPayload(action.ordinal(), selectedMode.ordinal(), idx, speakerPos));
+    private void sendSearch() {
+        String q = searchBox.getValue().trim();
+        if (!q.isEmpty()) {
+            ClientPlayNetworking.send(new SearchRequestPayload(q, false, false, selectedMode.ordinal(), BlockPos.ZERO));
+        }
+    }
+
+    private void sendControl(ControlAction action, PlayMode mode, int idx) {
+        ClientPlayNetworking.send(new ControlActionPayload(action.ordinal(), mode.ordinal(), idx, BlockPos.ZERO));
     }
 
     @Override
@@ -89,57 +108,60 @@ public class BeatCraftScreen extends Screen {
         float dtSec = Math.min(0.1f, Math.max(0.001f, (nowMs - lastFrameMs) / 1000f));
         lastFrameMs = nowMs;
 
-        float targetTabX = panelX + 14 + selectedMode.ordinal() * 76f;
+        float targetTabX = panelX + 14 + selectedMode.ordinal() * 82f;
         tabSliderX += (targetTabX - tabSliderX) * (1f - (float) Math.exp(-14.0 * dtSec));
         float eqPhase = (nowMs % 6283L) * 0.006f;
 
         gfx.fill(panelX - 1, panelY - 1, panelX + panelW + 1, panelY + panelH + 1, 0xFF3E4668);
         gfx.fill(panelX, panelY, panelX + panelW, panelY + panelH, 0xEA131622);
-        gfx.fill((int) tabSliderX, panelY + 37, (int) tabSliderX + 72, panelY + 39, 0xFF6B7CFF);
+        gfx.fill((int) tabSliderX, panelY + 33, (int) tabSliderX + 78, panelY + 35, 0xFF6B7CFF);
 
         List<TrackInfo> results = YouTubeAudioEngine.getLastSearchResults();
-        SyncStatePayload sync = YouTubeAudioEngine.getLatestSync();
+        SyncStatePayload tabSync = YouTubeAudioEngine.getViewSync(selectedMode);
+        SyncStatePayload activeSync = YouTubeAudioEngine.getLatestSync();
+        JamStatePayload jam = YouTubeAudioEngine.getLatestJamState();
 
-        int listY = panelY + 72;
-        if (!results.isEmpty()) {
-            gfx.text(this.font, "Search Results (Click to Queue)", panelX + 14, listY, 0xFF9AA5CE);
+        int listY = panelY + 68;
+        if (!results.isEmpty() && !(selectedMode == PlayMode.JAM && (jam == null || !jam.inSession()))) {
+            gfx.text(this.font, "Search Results  (Play = Now, +Q = Add to Queue)", panelX + 14, listY, 0xFF9AA5CE);
             int rowY = listY + 12;
             for (int i = 0; i < Math.min(5, results.size()); i++) {
                 TrackInfo t = results.get(i);
-                boolean hovered = mouseX >= panelX + 14 && mouseX <= panelX + panelW - 14 && mouseY >= rowY && mouseY <= rowY + 16;
-                gfx.fill(panelX + 14, rowY, panelX + panelW - 14, rowY + 16, hovered ? 0xFF252B42 : 0xFF1A1E2E);
-                gfx.text(this.font, fitWidth(t.title(), panelW - 40), panelX + 18, rowY + 4, 0xFFE6EAFF);
-                rowY += 18;
+                gfx.fill(panelX + 14, rowY, panelX + panelW - 14, rowY + 17, 0xFF1A1E2E);
+                gfx.text(this.font, fitWidth(t.title(), panelW - 110), panelX + 18, rowY + 4, 0xFFE6EAFF);
+                // Play button
+                gfx.fill(panelX + panelW - 86, rowY + 1, panelX + panelW - 50, rowY + 16, 0xFF3B4CCA);
+                gfx.text(this.font, "Play", panelX + panelW - 78, rowY + 4, 0xFFFFFFFF);
+                // +Q button
+                gfx.fill(panelX + panelW - 46, rowY + 1, panelX + panelW - 16, rowY + 16, 0xFF2B3554);
+                gfx.text(this.font, "+Q", panelX + panelW - 37, rowY + 4, 0xFFD5DCFF);
+                rowY += 19;
             }
-        } else if (sync != null) {
-            gfx.text(this.font, "Up Next (" + sync.queue().size() + ")", panelX + 14, listY, 0xFF9AA5CE);
-            int rowY = listY + 12;
-            for (int i = 0; i < Math.min(5, sync.queue().size()); i++) {
-                TrackInfo t = sync.queue().get(i);
-                gfx.fill(panelX + 14, rowY, panelX + panelW - 14, rowY + 16, 0xFF1A1E2E);
-                gfx.text(this.font, fitWidth((i + 1) + ". " + t.title(), panelW - 40), panelX + 18, rowY + 4, 0xFFD5DCFF);
-                rowY += 18;
-            }
+        } else if (selectedMode == PlayMode.JAM) {
+            renderJamBody(gfx, jam, tabSync, listY);
+        } else {
+            renderQueueBody(gfx, tabSync, listY);
         }
 
-        int npY = panelY + panelH - 58;
+        // Now Playing bar (always shows currently playing audio across modes)
+        int npY = panelY + panelH - 56;
         gfx.fill(panelX + 14, npY, panelX + panelW - 14, npY + 20, 0xFF1B2033);
         String status = YouTubeAudioEngine.getStatusText();
-        String nowTitle = (sync != null && sync.hasTrack())
-                ? fitWidth((status.isEmpty() ? "" : "[" + status + "] ") + sync.currentTrack().title(), panelW - 72)
+        String nowTitle = (activeSync != null && activeSync.hasTrack())
+                ? fitWidth((status.isEmpty() ? "" : "[" + status + "] ") + activeSync.currentTrack().title(), panelW - 88)
                 : "Nothing playing";
         gfx.text(this.font, nowTitle, panelX + 38, npY + 6, 0xFFFFFFFF);
 
-        boolean playing = sync != null && sync.hasTrack() && !sync.paused();
+        boolean playing = activeSync != null && activeSync.hasTrack() && !activeSync.paused();
         for (int b = 0; b < 5; b++) {
             int bh = playing ? 3 + (int) ((Math.sin(eqPhase + b * 1.1) + 1.0) * 5.0) : 2;
             int bx = panelX + 18 + b * 3;
             gfx.fill(bx, npY + 15 - bh, bx + 2, npY + 15, 0xFF6B7CFF);
         }
 
-        int volX = panelX + 234;
-        int volY = panelY + panelH - 24;
-        int volW = 90;
+        int volX = panelX + 244;
+        int volY = panelY + panelH - 22;
+        int volW = 98;
         gfx.fill(volX, volY, volX + volW, volY + 4, 0xFF2B324A);
         int fillW = (int) (volW * YouTubeAudioEngine.getVolume());
         gfx.fill(volX, volY, volX + fillW, volY + 4, 0xFF6B7CFF);
@@ -148,36 +170,174 @@ public class BeatCraftScreen extends Screen {
         super.extractRenderState(gfx, mouseX, mouseY, delta);
     }
 
+    private void renderQueueBody(GuiGraphicsExtractor gfx, SyncStatePayload sync, int listY) {
+        int qSize = sync != null ? sync.queue().size() : 0;
+        String loopStr = (sync != null && sync.looping()) ? " [LOOP]" : "";
+        gfx.text(this.font, selectedMode.name() + " Queue (" + qSize + ")" + loopStr, panelX + 14, listY, 0xFF9AA5CE);
+        int rowY = listY + 12;
+        if (sync == null || sync.queue().isEmpty()) {
+            gfx.text(this.font, "Queue is empty. Search above to Play or +Queue.", panelX + 18, rowY + 6, 0xFF6B7394);
+            return;
+        }
+        for (int i = 0; i < Math.min(5, sync.queue().size()); i++) {
+            TrackInfo t = sync.queue().get(i);
+            gfx.fill(panelX + 14, rowY, panelX + panelW - 14, rowY + 17, 0xFF1A1E2E);
+            gfx.text(this.font, fitWidth((i + 1) + ". " + t.title(), panelW - 92), panelX + 18, rowY + 4, 0xFFD5DCFF);
+            if (i > 0) {
+                gfx.fill(panelX + panelW - 64, rowY + 1, panelX + panelW - 38, rowY + 16, 0xFF2B3554);
+                gfx.text(this.font, "Top", panelX + panelW - 60, rowY + 4, 0xFFD5DCFF);
+            }
+            gfx.fill(panelX + panelW - 34, rowY + 1, panelX + panelW - 16, rowY + 16, 0xFF5A2A35);
+            gfx.text(this.font, "X", panelX + panelW - 28, rowY + 4, 0xFFFFD0D5);
+            rowY += 19;
+        }
+    }
+
+    private void renderJamBody(GuiGraphicsExtractor gfx, JamStatePayload jam, SyncStatePayload jamSync, int listY) {
+        if (jam == null || !jam.inSession()) {
+            gfx.fill(panelX + 14, listY, panelX + 146, listY + 18, 0xFF3B4CCA);
+            gfx.text(this.font, "+ Create Jam Session", panelX + 22, listY + 5, 0xFFFFFFFF);
+            gfx.text(this.font, "Active Sessions:", panelX + 158, listY + 5, 0xFF9AA5CE);
+
+            int rowY = listY + 22;
+            if (jam == null || jam.availableSessions().isEmpty()) {
+                gfx.text(this.font, "No active Jam Sessions. Create one!", panelX + 18, rowY + 6, 0xFF6B7394);
+                return;
+            }
+            for (int i = 0; i < Math.min(4, jam.availableSessions().size()); i++) {
+                JamSessionSummary s = jam.availableSessions().get(i);
+                gfx.fill(panelX + 14, rowY, panelX + panelW - 14, rowY + 18, 0xFF1A1E2E);
+                gfx.text(this.font, fitWidth(s.name() + " (" + s.memberCount() + ")", panelW - 110), panelX + 18, rowY + 5, 0xFFE6EAFF);
+                int btnColor = s.requestedByMe() ? 0xFF3A3F54 : 0xFF2E6B4F;
+                gfx.fill(panelX + panelW - 88, rowY + 1, panelX + panelW - 16, rowY + 17, btnColor);
+                gfx.text(this.font, s.requestedByMe() ? "Requested" : "Join Req", panelX + panelW - 80, rowY + 5, 0xFFFFFFFF);
+                rowY += 20;
+            }
+            return;
+        }
+
+        // In Jam Session
+        gfx.text(this.font, fitWidth(jam.sessionName() + " (" + jam.members().size() + " members)", panelW - 95), panelX + 14, listY + 3, 0xFF9AE6B4);
+        gfx.fill(panelX + panelW - 76, listY, panelX + panelW - 14, listY + 15, 0xFF5A2A35);
+        gfx.text(this.font, jam.isHost() ? "Disband" : "Leave", panelX + panelW - 64, listY + 4, 0xFFFFD0D5);
+
+        int nextY = listY + 18;
+        if (jam.isHost() && !jam.pendingRequests().isEmpty()) {
+            JamMemberInfo req = jam.pendingRequests().get(0);
+            gfx.fill(panelX + 14, nextY, panelX + panelW - 14, nextY + 17, 0xFF282E4A);
+            gfx.text(this.font, fitWidth("Join req: " + req.name(), panelW - 120), panelX + 18, nextY + 4, 0xFFFFE08A);
+            gfx.fill(panelX + panelW - 98, nextY + 1, panelX + panelW - 56, nextY + 16, 0xFF2E6B4F);
+            gfx.text(this.font, "Accept", panelX + panelW - 93, nextY + 4, 0xFFFFFFFF);
+            gfx.fill(panelX + panelW - 52, nextY + 1, panelX + panelW - 16, nextY + 16, 0xFF5A2A35);
+            gfx.text(this.font, "Deny", panelX + panelW - 46, nextY + 4, 0xFFFFD0D5);
+            nextY += 20;
+        }
+        renderQueueBody(gfx, jamSync, nextY);
+    }
+
     @Override
     public boolean mouseClicked(MouseButtonEvent event, boolean doubleClick) {
         if (event.button() == InputConstants.MOUSE_BUTTON_LEFT) {
             double mouseX = event.x(), mouseY = event.y();
+            int listY = panelY + 68;
             List<TrackInfo> results = YouTubeAudioEngine.getLastSearchResults();
-            int rowY = panelY + 84;
-            for (int i = 0; i < Math.min(5, results.size()); i++) {
-                if (mouseX >= panelX + 14 && mouseX <= panelX + panelW - 14 && mouseY >= rowY && mouseY <= rowY + 16) {
+            JamStatePayload jam = YouTubeAudioEngine.getLatestJamState();
+
+            if (!results.isEmpty() && !(selectedMode == PlayMode.JAM && (jam == null || !jam.inSession()))) {
+                int rowY = listY + 12;
+                for (int i = 0; i < Math.min(5, results.size()); i++) {
                     TrackInfo t = results.get(i);
-                    ClientPlayNetworking.send(new SearchRequestPayload("https://www.youtube.com/watch?v=" + t.videoId(), true, selectedMode.ordinal(), speakerPos));
-                    YouTubeAudioEngine.setSearchResults(List.of());
-                    return true;
+                    if (mouseY >= rowY && mouseY <= rowY + 17) {
+                        if (mouseX >= panelX + panelW - 86 && mouseX <= panelX + panelW - 50) {
+                            ClientPlayNetworking.send(new SearchRequestPayload("https://www.youtube.com/watch?v=" + t.videoId(), true, true, selectedMode.ordinal(), BlockPos.ZERO));
+                            YouTubeAudioEngine.setSearchResults(List.of());
+                            return true;
+                        }
+                        if (mouseX >= panelX + panelW - 46 && mouseX <= panelX + panelW - 16) {
+                            ClientPlayNetworking.send(new SearchRequestPayload("https://www.youtube.com/watch?v=" + t.videoId(), true, false, selectedMode.ordinal(), BlockPos.ZERO));
+                            YouTubeAudioEngine.setSearchResults(List.of());
+                            return true;
+                        }
+                    }
+                    rowY += 19;
                 }
-                rowY += 18;
+            } else if (selectedMode == PlayMode.JAM) {
+                if (jam == null || !jam.inSession()) {
+                    if (mouseX >= panelX + 14 && mouseX <= panelX + 146 && mouseY >= listY && mouseY <= listY + 18) {
+                        ClientPlayNetworking.send(new JamActionPayload(JamAction.CREATE.ordinal(), ZERO_UUID, ""));
+                        return true;
+                    }
+                    if (jam != null) {
+                        int rowY = listY + 22;
+                        for (int i = 0; i < Math.min(4, jam.availableSessions().size()); i++) {
+                            JamSessionSummary s = jam.availableSessions().get(i);
+                            if (mouseX >= panelX + panelW - 88 && mouseX <= panelX + panelW - 16 && mouseY >= rowY && mouseY <= rowY + 18 && !s.requestedByMe()) {
+                                ClientPlayNetworking.send(new JamActionPayload(JamAction.REQUEST_JOIN.ordinal(), s.sessionId(), ""));
+                                return true;
+                            }
+                            rowY += 20;
+                        }
+                    }
+                } else {
+                    if (mouseX >= panelX + panelW - 76 && mouseX <= panelX + panelW - 14 && mouseY >= listY && mouseY <= listY + 15) {
+                        ClientPlayNetworking.send(new JamActionPayload(JamAction.LEAVE.ordinal(), ZERO_UUID, ""));
+                        return true;
+                    }
+                    int nextY = listY + 18;
+                    if (jam.isHost() && !jam.pendingRequests().isEmpty()) {
+                        JamMemberInfo req = jam.pendingRequests().get(0);
+                        if (mouseY >= nextY && mouseY <= nextY + 17) {
+                            if (mouseX >= panelX + panelW - 98 && mouseX <= panelX + panelW - 56) {
+                                ClientPlayNetworking.send(new JamActionPayload(JamAction.ACCEPT_REQUEST.ordinal(), req.playerId(), ""));
+                                return true;
+                            }
+                            if (mouseX >= panelX + panelW - 52 && mouseX <= panelX + panelW - 16) {
+                                ClientPlayNetworking.send(new JamActionPayload(JamAction.DENY_REQUEST.ordinal(), req.playerId(), ""));
+                                return true;
+                            }
+                        }
+                        nextY += 20;
+                    }
+                    if (handleQueueClick(YouTubeAudioEngine.getViewSync(PlayMode.JAM), nextY, mouseX, mouseY)) return true;
+                }
+            } else {
+                if (handleQueueClick(YouTubeAudioEngine.getViewSync(selectedMode), listY, mouseX, mouseY)) return true;
             }
-            int volX = panelX + 234, volY = panelY + panelH - 28;
-            if (mouseX >= volX && mouseX <= volX + 90 && mouseY >= volY && mouseY <= volY + 14) {
+
+            int volX = panelX + 244, volY = panelY + panelH - 26;
+            if (mouseX >= volX && mouseX <= volX + 98 && mouseY >= volY && mouseY <= volY + 14) {
                 draggingVolume = true;
-                YouTubeAudioEngine.setVolume((float) (mouseX - volX) / 90f);
+                YouTubeAudioEngine.setVolume((float) (mouseX - volX) / 98f);
                 return true;
             }
         }
         return super.mouseClicked(event, doubleClick);
     }
 
+    private boolean handleQueueClick(SyncStatePayload sync, int listY, double mouseX, double mouseY) {
+        if (sync == null || sync.queue().isEmpty()) return false;
+        int rowY = listY + 12;
+        for (int i = 0; i < Math.min(5, sync.queue().size()); i++) {
+            if (mouseY >= rowY && mouseY <= rowY + 17) {
+                if (i > 0 && mouseX >= panelX + panelW - 64 && mouseX <= panelX + panelW - 38) {
+                    sendControl(ControlAction.MOVE_TOP, selectedMode, i);
+                    return true;
+                }
+                if (mouseX >= panelX + panelW - 34 && mouseX <= panelX + panelW - 16) {
+                    sendControl(ControlAction.REMOVE_AT, selectedMode, i);
+                    return true;
+                }
+            }
+            rowY += 19;
+        }
+        return false;
+    }
+
     @Override
     public boolean mouseDragged(MouseButtonEvent event, double dx, double dy) {
         if (draggingVolume && event.button() == InputConstants.MOUSE_BUTTON_LEFT) {
-            int volX = panelX + 234;
-            YouTubeAudioEngine.setVolume((float) (event.x() - volX) / 90f);
+            int volX = panelX + 244;
+            YouTubeAudioEngine.setVolume((float) (event.x() - volX) / 98f);
             return true;
         }
         return super.mouseDragged(event, dx, dy);
