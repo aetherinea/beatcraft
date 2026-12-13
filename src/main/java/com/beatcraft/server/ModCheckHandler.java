@@ -33,11 +33,13 @@ public final class ModCheckHandler {
     private ModCheckHandler() {}
 
     public static void register() {
-        ServerPlayNetworking.registerGlobalReceiver(BeatCraftPayloads.ClientHelloPayload.TYPE, (payload, context) -> {
-            UUID id = context.player().getUUID();
-            MODDED_PLAYERS.add(id);
-            PENDING_CHECKS.remove(id);
-        });
+        ServerPlayNetworking.registerGlobalReceiver(BeatCraftPayloads.ClientHelloPayload.TYPE, (payload, context) ->
+                context.server().execute(() -> {
+                    UUID id = context.player().getUUID();
+                    MODDED_PLAYERS.add(id);
+                    PENDING_CHECKS.remove(id);
+                })
+        );
 
         ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> {
             UUID id = handler.getPlayer().getUUID();
@@ -49,11 +51,17 @@ public final class ModCheckHandler {
             UUID id = handler.getPlayer().getUUID();
             MODDED_PLAYERS.remove(id);
             PENDING_CHECKS.remove(id);
+            ServerQueueManager.onPlayerDisconnect(id);
         });
     }
 
     public static boolean isModded(UUID playerId) {
         return MODDED_PLAYERS.contains(playerId);
+    }
+
+    public static void clearAll() {
+        MODDED_PLAYERS.clear();
+        PENDING_CHECKS.clear();
     }
 
     public static void tick(MinecraftServer server) {
@@ -88,7 +96,7 @@ public final class ModCheckHandler {
                     List.of()
             );
             ActionButton downloadBtn = new ActionButton(
-                    new CommonButtonData(Component.literal(cfg.downloadButtonLabel), 200),
+                    new CommonButtonData(Component.literal(cfg.downloadButtonLabel), Optional.empty(), 200),
                     Optional.of(new StaticAction(new ClickEvent.OpenUrl(uri)))
             );
             Dialog dialog = new NoticeDialog(common, downloadBtn);

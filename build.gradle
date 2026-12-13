@@ -28,9 +28,17 @@ dependencies {
 
     shade("dev.arbjerg:lavaplayer:${project.lavaplayer_version}") {
         exclude group: 'org.slf4j'
+        exclude group: 'commons-io'
+        exclude group: 'commons-codec'
+        exclude group: 'org.apache.commons', module: 'commons-lang3'
+        exclude group: 'com.google.code.gson'
     }
     shade("dev.lavalink.youtube:v2:${project.youtube_source_version}") {
         exclude group: 'org.slf4j'
+        exclude group: 'commons-io'
+        exclude group: 'commons-codec'
+        exclude group: 'org.apache.commons', module: 'commons-lang3'
+        exclude group: 'com.google.code.gson'
     }
 }
 
@@ -53,12 +61,10 @@ java {
 
 jar {
     duplicatesStrategy = DuplicatesStrategy.EXCLUDE
-    from("LICENSE") {
-        rename { "${it}_${project.archives_base_name}" }
-    }
     from {
         configurations.shade.collect { it.isDirectory() ? it : zipTree(it) }
     } {
         exclude 'META-INF/*.SF', 'META-INF/*.DSA', 'META-INF/*.RSA', 'META-INF/MANIFEST.MF'
+        exclude 'module-info.class', 'META-INF/versions/*/module-info.class'
     }
 }

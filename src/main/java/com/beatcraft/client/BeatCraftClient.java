@@ -6,31 +6,43 @@ import com.beatcraft.client.ui.NowPlayingHud;
 import com.beatcraft.network.BeatCraftPayloads.*;
 import com.mojang.blaze3d.platform.InputConstants;
 import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
-import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
-import net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback;
+import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
+import net.fabricmc.fabric.api.client.rendering.v1.hud.VanillaHudElements;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.core.BlockPos;
-import org.lwjgl.glfw.GLFW;
+import net.minecraft.resources.Identifier;
 
 public class BeatCraftClient implements ClientModInitializer {
+    private static final KeyMapping.Category CATEGORY =
+            KeyMapping.Category.register(Identifier.fromNamespaceAndPath("beatcraft", "beatcraft"));
     private static KeyMapping openMenuKey;
 
     @Override
     public void onInitializeClient() {
         YouTubeAudioEngine.init();
 
-        openMenuKey = KeyBindingHelper.registerKeyBinding(new KeyMapping(
+        openMenuKey = KeyMappingHelper.registerKeyBinding(new KeyMapping(
                 "key.beatcraft.open_menu",
-                InputConstants.Type.KEYSYM,
-                GLFW.GLFW_KEY_M,
-                "category.beatcraft"
+                InputConstants.Type.KEYBOARD,
+                InputConstants.KEY_M,
+                CATEGORY
         ));
 
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) ->
-                ClientPlayNetworking.send(new ClientHelloPayload("1.0.0"))
+                ClientPlayNetworking.send(new ClientHelloPayload("1.0.1"))
+        );
+
+        ClientPlayConnectionEvents.DISCONNECT.register((handler, client) ->
+                YouTubeAudioEngine.stopPlayback()
+        );
+
+        ClientLifecycleEvents.CLIENT_STOPPING.register(client ->
+                YouTubeAudioEngine.shutdown()
         );
 
         ClientPlayNetworking.registerGlobalReceiver(SyncStatePayload.TYPE, (payload, context) ->
@@ -42,20 +54,23 @@ public class BeatCraftClient implements ClientModInitializer {
         );
 
         ClientPlayNetworking.registerGlobalReceiver(OpenMenuPayload.TYPE, (payload, context) ->
-                context.client().execute(() -> context.client().setScreen(
-                        new BeatCraftScreen(PlayMode.values()[payload.modeOrdinal()], payload.speakerPos())
-                ))
+                context.client().execute(() -> {
+                    int idx = Math.clamp(payload.modeOrdinal(), 0, PlayMode.values().length - 1);
+                    context.client().gui.setScreen(new BeatCraftScreen(PlayMode.values()[idx], payload.speakerPos()));
+                })
         );
 
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
-            YouTubeAudioEngine.updateSpatialPosition();
+            YouTubeAudioEngine.tickClient();
             while (openMenuKey.consumeClick()) {
-                client.setScreen(new BeatCraftScreen(PlayMode.PERSONAL, BlockPos.ZERO));
+                client.gui.setScreen(new BeatCraftScreen(PlayMode.PERSONAL, BlockPos.ZERO));
             }
         });
 
-        HudRenderCallback.EVENT.register((gfx, tickCounter) ->
-                NowPlayingHud.render(gfx, tickCounter.getGameTimeDeltaPartialTick(true))
+        HudElementRegistry.attachElementAfter(
+                VanillaHudElements.CHAT,
+                Identifier.fromNamespaceAndPath("beatcraft", "now_playing"),
+                (gfx, tickCounter) -> NowPlayingHud.render(gfx, tickCounter.getGameTimeDeltaPartialTick(true))
         );
     }
 }

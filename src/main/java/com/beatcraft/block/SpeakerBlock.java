@@ -29,7 +29,7 @@ public class SpeakerBlock extends Block {
     @Override
     public BlockState playerWillDestroy(Level level, BlockPos pos, BlockState state, Player player) {
         if (level instanceof ServerLevel sl) {
-            ServerQueueManager.removeSpeaker(pos, sl.getServer());
+            ServerQueueManager.removeSpeaker(sl.dimension(), pos, sl.getServer());
         }
         return super.playerWillDestroy(level, pos, state, player);
     }

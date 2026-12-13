@@ -2,13 +2,16 @@ package com.beatcraft.client.ui;
 
 import com.beatcraft.client.audio.YouTubeAudioEngine;
 import com.beatcraft.network.BeatCraftPayloads.*;
+import com.mojang.blaze3d.platform.InputConstants;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
-import net.minecraft.client.gui.GuiGraphics;
+import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.input.MouseButtonEvent;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
+import net.minecraft.util.Util;
 
 import java.util.List;
 
@@ -18,8 +21,8 @@ public class BeatCraftScreen extends Screen {
 
     private EditBox searchBox;
     private float tabSliderX = 0f;
-    private float eqPhase = 0f;
     private boolean draggingVolume = false;
+    private long lastFrameMs = Util.getMillis();
 
     private int panelX, panelY;
     private final int panelW = 340, panelH = 228;
@@ -37,7 +40,7 @@ public class BeatCraftScreen extends Screen {
         tabSliderX = panelX + 14 + selectedMode.ordinal() * 76f;
 
         searchBox = new EditBox(this.font, panelX + 14, panelY + 46, panelW - 92, 18, Component.literal("Search YouTube or paste URL..."));
-        searchBox.setMaxLength(200);
+        searchBox.setMaxLength(256);
         searchBox.setHint(Component.literal("Search YouTube or paste URL..."));
         addRenderableWidget(searchBox);
 
@@ -76,12 +79,20 @@ public class BeatCraftScreen extends Screen {
     }
 
     @Override
-    public void render(GuiGraphics gfx, int mouseX, int mouseY, float delta) {
-        float targetTabX = panelX + 14 + selectedMode.ordinal() * 76f;
-        tabSliderX += (targetTabX - tabSliderX) * Math.min(1f, delta * 0.35f);
-        eqPhase += delta * 0.25f;
-
+    public void extractBackground(GuiGraphicsExtractor gfx, int mouseX, int mouseY, float delta) {
         gfx.fill(0, 0, this.width, this.height, 0x880B0D14);
+    }
+
+    @Override
+    public void extractRenderState(GuiGraphicsExtractor gfx, int mouseX, int mouseY, float delta) {
+        long nowMs = Util.getMillis();
+        float dtSec = Math.min(0.1f, Math.max(0.001f, (nowMs - lastFrameMs) / 1000f));
+        lastFrameMs = nowMs;
+
+        float targetTabX = panelX + 14 + selectedMode.ordinal() * 76f;
+        tabSliderX += (targetTabX - tabSliderX) * (1f - (float) Math.exp(-14.0 * dtSec));
+        float eqPhase = (nowMs % 6283L) * 0.006f;
+
         gfx.fill(panelX - 1, panelY - 1, panelX + panelW + 1, panelY + panelH + 1, 0xFF3E4668);
         gfx.fill(panelX, panelY, panelX + panelW, panelY + panelH, 0xEA131622);
         gfx.fill((int) tabSliderX, panelY + 37, (int) tabSliderX + 72, panelY + 39, 0xFF6B7CFF);
@@ -91,30 +102,30 @@ public class BeatCraftScreen extends Screen {
 
         int listY = panelY + 72;
         if (!results.isEmpty()) {
-            gfx.drawString(this.font, "Search Results (Click to Queue)", panelX + 14, listY, 0xFF9AA5CE);
+            gfx.text(this.font, "Search Results (Click to Queue)", panelX + 14, listY, 0xFF9AA5CE);
             int rowY = listY + 12;
             for (int i = 0; i < Math.min(5, results.size()); i++) {
                 TrackInfo t = results.get(i);
-                boolean hovered = mouseX >= panelX + 14 && mouseX <= panelX + panelW - 14 && mouseY >= rowY && mouseY <= rowY + 17;
+                boolean hovered = mouseX >= panelX + 14 && mouseX <= panelX + panelW - 14 && mouseY >= rowY && mouseY <= rowY + 16;
                 gfx.fill(panelX + 14, rowY, panelX + panelW - 14, rowY + 16, hovered ? 0xFF252B42 : 0xFF1A1E2E);
-                gfx.drawString(this.font, trim(t.title(), 38), panelX + 18, rowY + 4, 0xFFE6EAFF);
+                gfx.text(this.font, fitWidth(t.title(), panelW - 40), panelX + 18, rowY + 4, 0xFFE6EAFF);
                 rowY += 18;
             }
         } else if (sync != null) {
-            gfx.drawString(this.font, "Up Next (" + sync.queue().size() + ")", panelX + 14, listY, 0xFF9AA5CE);
+            gfx.text(this.font, "Up Next (" + sync.queue().size() + ")", panelX + 14, listY, 0xFF9AA5CE);
             int rowY = listY + 12;
             for (int i = 0; i < Math.min(5, sync.queue().size()); i++) {
                 TrackInfo t = sync.queue().get(i);
                 gfx.fill(panelX + 14, rowY, panelX + panelW - 14, rowY + 16, 0xFF1A1E2E);
-                gfx.drawString(this.font, (i + 1) + ". " + trim(t.title(), 36), panelX + 18, rowY + 4, 0xFFD5DCFF);
+                gfx.text(this.font, fitWidth((i + 1) + ". " + t.title(), panelW - 40), panelX + 18, rowY + 4, 0xFFD5DCFF);
                 rowY += 18;
             }
         }
 
         int npY = panelY + panelH - 58;
         gfx.fill(panelX + 14, npY, panelX + panelW - 14, npY + 20, 0xFF1B2033);
-        String nowTitle = (sync != null && sync.hasTrack()) ? trim(sync.currentTrack().title(), 32) : "Nothing playing";
-        gfx.drawString(this.font, nowTitle, panelX + 38, npY + 6, 0xFFFFFFFF);
+        String nowTitle = (sync != null && sync.hasTrack()) ? fitWidth(sync.currentTrack().title(), panelW - 72) : "Nothing playing";
+        gfx.text(this.font, nowTitle, panelX + 38, npY + 6, 0xFFFFFFFF);
 
         boolean playing = sync != null && sync.hasTrack() && !sync.paused();
         for (int b = 0; b < 5; b++) {
@@ -129,51 +140,56 @@ public class BeatCraftScreen extends Screen {
         gfx.fill(volX, volY, volX + volW, volY + 4, 0xFF2B324A);
         int fillW = (int) (volW * YouTubeAudioEngine.getVolume());
         gfx.fill(volX, volY, volX + fillW, volY + 4, 0xFF6B7CFF);
-        gfx.drawString(this.font, "Vol " + (int) (YouTubeAudioEngine.getVolume() * 100) + "%", volX, volY - 11, 0xFF9AA5CE);
+        gfx.text(this.font, "Vol " + (int) (YouTubeAudioEngine.getVolume() * 100) + "%", volX, volY - 11, 0xFF9AA5CE);
 
-        super.render(gfx, mouseX, mouseY, delta);
+        super.extractRenderState(gfx, mouseX, mouseY, delta);
     }
 
     @Override
-    public boolean mouseClicked(double mouseX, double mouseY, int button) {
-        List<TrackInfo> results = YouTubeAudioEngine.getLastSearchResults();
-        int rowY = panelY + 84;
-        for (int i = 0; i < Math.min(5, results.size()); i++) {
-            if (mouseX >= panelX + 14 && mouseX <= panelX + panelW - 14 && mouseY >= rowY && mouseY <= rowY + 16) {
-                TrackInfo t = results.get(i);
-                ClientPlayNetworking.send(new SearchRequestPayload("https://www.youtube.com/watch?v=" + t.videoId(), true, selectedMode.ordinal(), speakerPos));
-                YouTubeAudioEngine.setSearchResults(List.of());
+    public boolean mouseClicked(MouseButtonEvent event, boolean doubleClick) {
+        if (event.button() == InputConstants.MOUSE_BUTTON_LEFT) {
+            double mouseX = event.x(), mouseY = event.y();
+            List<TrackInfo> results = YouTubeAudioEngine.getLastSearchResults();
+            int rowY = panelY + 84;
+            for (int i = 0; i < Math.min(5, results.size()); i++) {
+                if (mouseX >= panelX + 14 && mouseX <= panelX + panelW - 14 && mouseY >= rowY && mouseY <= rowY + 16) {
+                    TrackInfo t = results.get(i);
+                    ClientPlayNetworking.send(new SearchRequestPayload("https://www.youtube.com/watch?v=" + t.videoId(), true, selectedMode.ordinal(), speakerPos));
+                    YouTubeAudioEngine.setSearchResults(List.of());
+                    return true;
+                }
+                rowY += 18;
+            }
+            int volX = panelX + 234, volY = panelY + panelH - 28;
+            if (mouseX >= volX && mouseX <= volX + 90 && mouseY >= volY && mouseY <= volY + 14) {
+                draggingVolume = true;
+                YouTubeAudioEngine.setVolume((float) (mouseX - volX) / 90f);
                 return true;
             }
-            rowY += 18;
         }
-        int volX = panelX + 234, volY = panelY + panelH - 28;
-        if (mouseX >= volX && mouseX <= volX + 90 && mouseY >= volY && mouseY <= volY + 14) {
-            draggingVolume = true;
-            YouTubeAudioEngine.setVolume((float) (mouseX - volX) / 90f);
-            return true;
-        }
-        return super.mouseClicked(mouseX, mouseY, button);
+        return super.mouseClicked(event, doubleClick);
     }
 
     @Override
-    public boolean mouseDragged(double mouseX, double mouseY, int button, double dx, double dy) {
-        if (draggingVolume) {
+    public boolean mouseDragged(MouseButtonEvent event, double dx, double dy) {
+        if (draggingVolume && event.button() == InputConstants.MOUSE_BUTTON_LEFT) {
             int volX = panelX + 234;
-            YouTubeAudioEngine.setVolume((float) (mouseX - volX) / 90f);
+            YouTubeAudioEngine.setVolume((float) (event.x() - volX) / 90f);
             return true;
         }
-        return super.mouseDragged(mouseX, mouseY, button, dx, dy);
+        return super.mouseDragged(event, dx, dy);
     }
 
     @Override
-    public boolean mouseReleased(double mouseX, double mouseY, int button) {
+    public boolean mouseReleased(MouseButtonEvent event) {
         draggingVolume = false;
-        return super.mouseReleased(mouseX, mouseY, button);
+        return super.mouseReleased(event);
     }
 
-    private static String trim(String s, int max) {
-        return s.length() <= max ? s : s.substring(0, max - 3) + "...";
+    private String fitWidth(String s, int maxPx) {
+        if (s == null || s.isEmpty()) return "";
+        if (this.font.width(s) <= maxPx) return s;
+        return this.font.plainSubstrByWidth(s, Math.max(8, maxPx - this.font.width("..."))) + "...";
     }
 
     @Override

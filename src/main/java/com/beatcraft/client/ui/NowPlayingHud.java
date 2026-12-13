@@ -3,22 +3,21 @@ package com.beatcraft.client.ui;
 import com.beatcraft.client.audio.YouTubeAudioEngine;
 import com.beatcraft.network.BeatCraftPayloads.SyncStatePayload;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.gui.GuiGraphics;
+import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.util.Util;
 
 public final class NowPlayingHud {
-    private static float eqPhase = 0f;
-
     private NowPlayingHud() {}
 
-    public static void render(GuiGraphics gfx, float delta) {
+    public static void render(GuiGraphicsExtractor gfx, float delta) {
         SyncStatePayload sync = YouTubeAudioEngine.getLatestSync();
         if (sync == null || !sync.hasTrack() || sync.paused()) return;
 
         Minecraft mc = Minecraft.getInstance();
-        if (mc.screen instanceof BeatCraftScreen) return;
+        if (mc.options.hideGui || mc.gui.screen() instanceof BeatCraftScreen) return;
 
-        eqPhase += delta * 0.25f;
-        int x = 10, y = 10, w = 165, h = 24;
+        float eqPhase = (Util.getMillis() % 6283L) * 0.006f;
+        int x = 10, y = 10, w = 168, h = 24;
         gfx.fill(x, y, x + w, y + h, 0xCC131622);
         gfx.fill(x, y + h - 2, x + w, y + h, 0xFF6B7CFF);
 
@@ -28,7 +27,10 @@ public final class NowPlayingHud {
         }
 
         String title = sync.currentTrack().title();
-        if (title.length() > 22) title = title.substring(0, 19) + "...";
-        gfx.drawString(mc.font, title, x + 22, y + 7, 0xFFFFFFFF);
+        int maxPx = w - 28;
+        if (mc.font.width(title) > maxPx) {
+            title = mc.font.plainSubstrByWidth(title, maxPx - mc.font.width("...")) + "...";
+        }
+        gfx.text(mc.font, title, x + 22, y + 7, 0xFFFFFFFF);
     }
 }

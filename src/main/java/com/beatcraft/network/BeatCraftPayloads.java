@@ -24,9 +24,9 @@ public final class BeatCraftPayloads {
 
     public record TrackInfo(String videoId, String title, String author, long durationMs) {
         public static final StreamCodec<RegistryFriendlyByteBuf, TrackInfo> CODEC = StreamCodec.composite(
-                ByteBufCodecs.STRING_UTF8, TrackInfo::videoId,
-                ByteBufCodecs.STRING_UTF8, TrackInfo::title,
-                ByteBufCodecs.STRING_UTF8, TrackInfo::author,
+                ByteBufCodecs.stringUtf8(64), TrackInfo::videoId,
+                ByteBufCodecs.stringUtf8(256), TrackInfo::title,
+                ByteBufCodecs.stringUtf8(128), TrackInfo::author,
                 ByteBufCodecs.VAR_LONG, TrackInfo::durationMs,
                 TrackInfo::new
         );
@@ -35,7 +35,7 @@ public final class BeatCraftPayloads {
     public record ClientHelloPayload(String modVersion) implements CustomPacketPayload {
         public static final Type<ClientHelloPayload> TYPE = new Type<>(Identifier.fromNamespaceAndPath("beatcraft", "client_hello"));
         public static final StreamCodec<RegistryFriendlyByteBuf, ClientHelloPayload> CODEC = StreamCodec.composite(
-                ByteBufCodecs.STRING_UTF8, ClientHelloPayload::modVersion,
+                ByteBufCodecs.stringUtf8(64), ClientHelloPayload::modVersion,
                 ClientHelloPayload::new
         );
         @Override public Type<? extends CustomPacketPayload> type() { return TYPE; }
@@ -44,7 +44,7 @@ public final class BeatCraftPayloads {
     public record SearchRequestPayload(String query, boolean enqueueFirst, int modeOrdinal, BlockPos speakerPos) implements CustomPacketPayload {
         public static final Type<SearchRequestPayload> TYPE = new Type<>(Identifier.fromNamespaceAndPath("beatcraft", "search_req"));
         public static final StreamCodec<RegistryFriendlyByteBuf, SearchRequestPayload> CODEC = StreamCodec.composite(
-                ByteBufCodecs.STRING_UTF8, SearchRequestPayload::query,
+                ByteBufCodecs.stringUtf8(256), SearchRequestPayload::query,
                 ByteBufCodecs.BOOL, SearchRequestPayload::enqueueFirst,
                 ByteBufCodecs.VAR_INT, SearchRequestPayload::modeOrdinal,
                 BlockPos.STREAM_CODEC, SearchRequestPayload::speakerPos,
@@ -90,7 +90,7 @@ public final class BeatCraftPayloads {
                 boolean paused = buf.readBoolean();
                 boolean looping = buf.readBoolean();
                 boolean globalSub = buf.readBoolean();
-                int qSize = buf.readVarInt();
+                int qSize = Math.clamp(buf.readVarInt(), 0, 256);
                 List<TrackInfo> q = new ArrayList<>(qSize);
                 for (int i = 0; i < qSize; i++) q.add(TrackInfo.CODEC.decode(buf));
                 return new SyncStatePayload(mode, pos, hasTrack, current, posMs, epochMs, paused, looping, globalSub, q);
@@ -107,8 +107,9 @@ public final class BeatCraftPayloads {
                 buf.writeBoolean(val.paused);
                 buf.writeBoolean(val.looping);
                 buf.writeBoolean(val.globalSubscribed);
-                buf.writeVarInt(val.queue.size());
-                for (TrackInfo t : val.queue) TrackInfo.CODEC.encode(buf, t);
+                int qSize = Math.min(val.queue.size(), 256);
+                buf.writeVarInt(qSize);
+                for (int i = 0; i < qSize; i++) TrackInfo.CODEC.encode(buf, val.queue.get(i));
             }
         };
         @Override public Type<? extends CustomPacketPayload> type() { return TYPE; }
@@ -117,7 +118,7 @@ public final class BeatCraftPayloads {
     public record SearchResultsPayload(List<TrackInfo> results) implements CustomPacketPayload {
         public static final Type<SearchResultsPayload> TYPE = new Type<>(Identifier.fromNamespaceAndPath("beatcraft", "search_res"));
         public static final StreamCodec<RegistryFriendlyByteBuf, SearchResultsPayload> CODEC = StreamCodec.composite(
-                TrackInfo.CODEC.apply(ByteBufCodecs.list()), SearchResultsPayload::results,
+                TrackInfo.CODEC.apply(ByteBufCodecs.list(16)), SearchResultsPayload::results,
                 SearchResultsPayload::new
         );
         @Override public Type<? extends CustomPacketPayload> type() { return TYPE; }
