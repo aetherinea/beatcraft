@@ -22,6 +22,7 @@ public class BeatCraftScreen extends Screen {
     private PlayMode selectedMode;
     private EditBox searchBox;
     private Button muteButton;
+    private Button globalButton;
     private float tabSliderX = 0f;
     private boolean draggingVolume = false;
     private long lastFrameMs = Util.getMillis();
@@ -49,11 +50,12 @@ public class BeatCraftScreen extends Screen {
                 .bounds(panelX + 178, panelY + 14, 78, 18).build());
 
         // Tune In / Leave button on right for Global
-        addRenderableWidget(Button.builder(Component.literal("Listen Global"), b -> {
-            SyncStatePayload active = YouTubeAudioEngine.getLatestSync();
-            boolean isGlobal = active != null && active.globalSubscribed();
-            sendControl(isGlobal ? ControlAction.LEAVE_GLOBAL : ControlAction.JOIN_GLOBAL, PlayMode.GLOBAL, -1);
-        }).bounds(panelX + 262, panelY + 14, 84, 18).build());
+        globalButton = addRenderableWidget(Button.builder(
+                Component.literal(YouTubeAudioEngine.isGlobalSubscribed() ? "Leave Global" : "Listen Global"),
+                b -> {
+                    boolean isGlobal = YouTubeAudioEngine.isGlobalSubscribed();
+                    sendControl(isGlobal ? ControlAction.LEAVE_GLOBAL : ControlAction.JOIN_GLOBAL, PlayMode.GLOBAL, -1);
+                }).bounds(panelX + 262, panelY + 14, 84, 18).build());
 
         searchBox = new EditBox(this.font, panelX + 14, panelY + 42, panelW - 92, 18, Component.literal("Search YouTube or paste URL..."));
         searchBox.setMaxLength(256);
@@ -112,6 +114,9 @@ public class BeatCraftScreen extends Screen {
 
     @Override
     public void extractRenderState(GuiGraphicsExtractor gfx, int mouseX, int mouseY, float delta) {
+        if (globalButton != null) {
+            globalButton.setMessage(Component.literal(YouTubeAudioEngine.isGlobalSubscribed() ? "Leave Global" : "Listen Global"));
+        }
         long nowMs = Util.getMillis();
         float dtSec = Math.min(0.1f, Math.max(0.001f, (nowMs - lastFrameMs) / 1000f));
         lastFrameMs = nowMs;

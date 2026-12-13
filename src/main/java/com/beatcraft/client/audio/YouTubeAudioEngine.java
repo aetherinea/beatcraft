@@ -78,6 +78,7 @@ public final class YouTubeAudioEngine {
     private static final Map<PlayMode, SyncStatePayload> viewSyncByMode = new EnumMap<>(PlayMode.class);
     private static final Map<BlockPos, SyncStatePayload> speakerViewSync = new ConcurrentHashMap<>();
     private static volatile JamStatePayload latestJamState = null;
+    private static volatile boolean globalSubscribed = false;
 
     private YouTubeAudioEngine() {}
 
@@ -95,12 +96,22 @@ public final class YouTubeAudioEngine {
         int nextInitialBuffer = 0;
         SourceDataLine line = null;
 
+        final Object audioLock = new Object();
+        volatile String dimensionId = "";
         volatile String activeVideoId = "";
         volatile long playGeneration = 0L;
+        volatile long pureJavaStartEpochMs = 0L;
+        volatile long pureJavaOffsetMs = 0L;
+        volatile boolean pureJavaFinished = false;
         volatile String statusText = "";
         volatile SyncStatePayload sync = null;
         volatile boolean paused = false;
         volatile float spatialGain = 1.0f;
+
+        long estimatedPureJavaPosMs() {
+            if (paused) return pureJavaOffsetMs;
+            return pureJavaOffsetMs + Math.max(0L, System.currentTimeMillis() - pureJavaStartEpochMs);
+        }
 
         AudioChannel(String key, boolean isSpeaker, BlockPos speakerPos) {
             this.key = key;
@@ -136,10 +147,12 @@ public final class YouTubeAudioEngine {
         }
 
         void updateOpenAlGain() {
-            if (alSource != 0) {
-                try {
-                    AL10.alSourcef(alSource, AL10.AL_GAIN, effectiveGain());
-                } catch (Throwable ignored) {}
+            synchronized (audioLock) {
+                if (alSource != 0) {
+                    try {
+                        AL10.alSourcef(alSource, AL10.AL_GAIN, effectiveGain());
+                    } catch (Throwable ignored) {}
+                }
             }
         }
 
@@ -162,32 +175,36 @@ public final class YouTubeAudioEngine {
         }
 
         void flushAudio() {
-            if (line != null) line.flush();
-            if (alSource != 0) {
-                try {
-                    AL10.alSourceStop(alSource);
-                    int queued = AL10.alGetSourcei(alSource, AL10.AL_BUFFERS_QUEUED);
-                    while (queued-- > 0) {
-                        AL10.alSourceUnqueueBuffers(alSource);
-                    }
-                    nextInitialBuffer = 0;
-                } catch (Throwable ignored) {}
+            synchronized (audioLock) {
+                if (line != null) line.flush();
+                if (alSource != 0) {
+                    try {
+                        AL10.alSourceStop(alSource);
+                        int queued = AL10.alGetSourcei(alSource, AL10.AL_BUFFERS_QUEUED);
+                        while (queued-- > 0) {
+                            AL10.alSourceUnqueueBuffers(alSource);
+                        }
+                        nextInitialBuffer = 0;
+                    } catch (Throwable ignored) {}
+                }
             }
         }
 
         void cleanupBackends() {
-            if (line != null) {
-                try { line.close(); } catch (Throwable ignored) {}
-                line = null;
-            }
-            if (alSource != 0) {
-                try {
-                    AL10.alSourceStop(alSource);
-                    AL10.alDeleteSources(alSource);
-                    if (alBuffers != null) AL10.alDeleteBuffers(alBuffers);
-                } catch (Throwable ignored) {}
-                alSource = 0;
-                alBuffers = null;
+            synchronized (audioLock) {
+                if (line != null) {
+                    try { line.close(); } catch (Throwable ignored) {}
+                    line = null;
+                }
+                if (alSource != 0) {
+                    try {
+                        AL10.alSourceStop(alSource);
+                        AL10.alDeleteSources(alSource);
+                        if (alBuffers != null) AL10.alDeleteBuffers(alBuffers);
+                    } catch (Throwable ignored) {}
+                    alSource = 0;
+                    alBuffers = null;
+                }
             }
         }
 
@@ -233,32 +250,38 @@ public final class YouTubeAudioEngine {
             line.start();
         }
 
-        private void writeOpenAl(byte[] pcm, int sampleRate, int channels) throws InterruptedException {
-            if (!initOpenAl()) {
-                openAlSupported = false;
-                return;
-            }
-            AL10.alSourcef(alSource, AL10.AL_GAIN, effectiveGain());
-
-            int processed = AL10.alGetSourcei(alSource, AL10.AL_BUFFERS_PROCESSED);
-            if (processed > 0) {
-                int buf = AL10.alSourceUnqueueBuffers(alSource);
-                fillAndQueue(buf, pcm, sampleRate, channels);
-                return;
-            }
-
-            if (nextInitialBuffer < AL_BUFFER_COUNT) {
-                fillAndQueue(alBuffers[nextInitialBuffer++], pcm, sampleRate, channels);
-                return;
-            }
-
-            while (running) {
-                Thread.sleep(5);
+        private void writeOpenAl(byte[] pcm, int sampleRate, int channels, long gen) throws InterruptedException {
+            synchronized (audioLock) {
+                if (!running || (!isSpeaker && gen != playGeneration && nativeDecodersAvailable == false)) return;
+                if (!initOpenAl()) {
+                    openAlSupported = false;
+                    return;
+                }
                 AL10.alSourcef(alSource, AL10.AL_GAIN, effectiveGain());
-                if (AL10.alGetSourcei(alSource, AL10.AL_BUFFERS_PROCESSED) > 0) {
+
+                int processed = AL10.alGetSourcei(alSource, AL10.AL_BUFFERS_PROCESSED);
+                if (processed > 0) {
                     int buf = AL10.alSourceUnqueueBuffers(alSource);
                     fillAndQueue(buf, pcm, sampleRate, channels);
                     return;
+                }
+
+                if (nextInitialBuffer < AL_BUFFER_COUNT) {
+                    fillAndQueue(alBuffers[nextInitialBuffer++], pcm, sampleRate, channels);
+                    return;
+                }
+            }
+
+            while (running && (nativeDecodersAvailable || gen == playGeneration)) {
+                Thread.sleep(5);
+                synchronized (audioLock) {
+                    if (alSource == 0) return;
+                    AL10.alSourcef(alSource, AL10.AL_GAIN, effectiveGain());
+                    if (AL10.alGetSourcei(alSource, AL10.AL_BUFFERS_PROCESSED) > 0) {
+                        int buf = AL10.alSourceUnqueueBuffers(alSource);
+                        fillAndQueue(buf, pcm, sampleRate, channels);
+                        return;
+                    }
                 }
             }
         }
@@ -274,9 +297,9 @@ public final class YouTubeAudioEngine {
             }
         }
 
-        void writePcm(byte[] data, int sampleRate, int channels) throws InterruptedException, LineUnavailableException {
+        void writePcm(byte[] data, int sampleRate, int channels, long gen) throws InterruptedException, LineUnavailableException {
             if (openAlSupported) {
-                writeOpenAl(data, sampleRate, channels);
+                writeOpenAl(data, sampleRate, channels, gen);
                 if (openAlSupported) return;
             }
             ensureLine(sampleRate, channels);
@@ -307,7 +330,7 @@ public final class YouTubeAudioEngine {
                         Thread.sleep(10);
                         continue;
                     }
-                    writePcm(frame.getData(), SAMPLE_RATE, 2);
+                    writePcm(frame.getData(), SAMPLE_RATE, 2, playGeneration);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                     break;
@@ -348,6 +371,11 @@ public final class YouTubeAudioEngine {
 
     public static void stopPlayback() {
         latestSync = null;
+        globalSubscribed = false;
+        viewSyncByMode.clear();
+        speakerViewSync.clear();
+        latestJamState = null;
+        lastSearchResults = List.of();
         for (AudioChannel ch : CHANNELS.values()) {
             ch.destroy();
         }
@@ -400,6 +428,7 @@ public final class YouTubeAudioEngine {
     }
 
     public static SyncStatePayload getLatestSync() { return latestSync; }
+    public static boolean isGlobalSubscribed() { return globalSubscribed; }
 
     public static int getActiveChannelCount() {
         int count = 0;
@@ -435,6 +464,7 @@ public final class YouTubeAudioEngine {
     public static void setSearchResults(List<TrackInfo> list) { lastSearchResults = list; }
 
     public static void applySync(SyncStatePayload sync) {
+        globalSubscribed = sync.globalSubscribed();
         int idx = Math.clamp(sync.modeOrdinal(), 0, PlayMode.values().length - 1);
         PlayMode mode = PlayMode.values()[idx];
         viewSyncByMode.put(mode, sync);
@@ -466,7 +496,11 @@ public final class YouTubeAudioEngine {
         AudioChannel ch = CHANNELS.computeIfAbsent(channelKey, k -> new AudioChannel(k, isSpeaker, sync.speakerPos()));
         ch.sync = sync;
         if (isSpeaker) {
-            updateChannelSpatialGain(ch, Minecraft.getInstance());
+            Minecraft mc = Minecraft.getInstance();
+            if (mc.level != null) {
+                ch.dimensionId = mc.level.dimension().identifier().toString();
+            }
+            updateChannelSpatialGain(ch, mc);
         } else {
             ch.spatialGain = 1.0f;
         }
@@ -475,11 +509,20 @@ public final class YouTubeAudioEngine {
         long targetPos = sync.paused() ? sync.positionMs() : sync.positionMs() + elapsed;
 
         if (!nativeDecodersAvailable) {
+            boolean wasPaused = ch.paused;
             ch.paused = sync.paused();
             if (sync.paused()) {
+                ch.pureJavaOffsetMs = sync.positionMs();
                 ch.flushAudio();
+            } else if (wasPaused) {
+                ch.pureJavaOffsetMs = targetPos;
+                ch.pureJavaStartEpochMs = System.currentTimeMillis();
             }
-            if (!sync.currentTrack().videoId().equals(ch.activeVideoId)) {
+
+            boolean trackChanged = !sync.currentTrack().videoId().equals(ch.activeVideoId);
+            boolean loopedRestart = ch.pureJavaFinished && !sync.paused() && targetPos < 5000L;
+            boolean needsSeek = !sync.paused() && Math.abs(ch.estimatedPureJavaPosMs() - targetPos) > 3000L;
+            if (trackChanged || loopedRestart || needsSeek) {
                 startPureJavaTrack(ch, sync.currentTrack().videoId(), targetPos);
             }
             return;
@@ -535,6 +578,9 @@ public final class YouTubeAudioEngine {
 
     private static void startPureJavaTrack(AudioChannel ch, String videoId, long initialTargetPosMs) {
         ch.activeVideoId = videoId;
+        ch.pureJavaFinished = false;
+        ch.pureJavaOffsetMs = initialTargetPosMs;
+        ch.pureJavaStartEpochMs = System.currentTimeMillis();
         final long gen = ++ch.playGeneration;
         ch.statusText = "Buffering...";
         ch.flushAudio();
@@ -620,7 +666,10 @@ public final class YouTubeAudioEngine {
                                 chunk[i + 1] = tmp;
                             }
                         }
-                        ch.writePcm(chunk, sampleRate, outChannels);
+                        ch.writePcm(chunk, sampleRate, outChannels, gen);
+                    }
+                    if (running && gen == ch.playGeneration) {
+                        ch.pureJavaFinished = true;
                     }
                 }
             }
@@ -907,7 +956,8 @@ public final class YouTubeAudioEngine {
         while (it.hasNext()) {
             AudioChannel ch = it.next().getValue();
             if (ch.isSpeaker) {
-                if (mc.player == null || mc.level == null) {
+                if (mc.player == null || mc.level == null
+                        || (!ch.dimensionId.isEmpty() && !ch.dimensionId.equals(mc.level.dimension().identifier().toString()))) {
                     ch.destroy();
                     it.remove();
                     continue;

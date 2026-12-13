@@ -38,6 +38,7 @@ public final class ModCheckHandler {
                     UUID id = context.player().getUUID();
                     MODDED_PLAYERS.add(id);
                     PENDING_CHECKS.remove(id);
+                    ServerQueueManager.onPlayerReady(context.player(), context.server());
                 })
         );
 
@@ -51,7 +52,7 @@ public final class ModCheckHandler {
             UUID id = handler.getPlayer().getUUID();
             MODDED_PLAYERS.remove(id);
             PENDING_CHECKS.remove(id);
-            ServerQueueManager.onPlayerDisconnect(id);
+            ServerQueueManager.onPlayerDisconnect(id, server);
         });
     }
 

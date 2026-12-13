@@ -1,8 +1,10 @@
 package com.beatcraft.server;
 
 import com.beatcraft.config.ServerConfig;
-import com.beatcraft.network.BeatCraftPayloads;
 import com.beatcraft.network.BeatCraftPayloads.*;
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.google.gson.JsonParseException;
 import com.sedmelluq.discord.lavaplayer.player.AudioLoadResultHandler;
 import com.sedmelluq.discord.lavaplayer.player.AudioPlayerManager;
 import com.sedmelluq.discord.lavaplayer.player.DefaultAudioPlayerManager;
@@ -13,8 +15,11 @@ import dev.lavalink.youtube.YoutubeAudioSourceManager;
 import dev.lavalink.youtube.YoutubeSourceOptions;
 import dev.lavalink.youtube.clients.*;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
+import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.registries.Registries;
 import net.minecraft.network.chat.Component;
+import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
@@ -23,12 +28,21 @@ import net.minecraft.server.permissions.Permissions;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.phys.Vec3;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
 import java.net.URI;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.*;
 import java.util.concurrent.*;
 
 public final class ServerQueueManager {
+    private static final Logger LOGGER = LoggerFactory.getLogger("BeatCraft");
+    private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+    private static final Path STATE_PATH = FabricLoader.getInstance().getConfigDir().resolve("beatcraft-state.json");
+
     private static final double MAX_SPEAKER_INTERACT_DIST_SQ = 64.0;
     private static final long SEARCH_COOLDOWN_MS = 1000L;
     private static final long CONTROL_COOLDOWN_MS = 150L;
@@ -48,6 +62,8 @@ public final class ServerQueueManager {
         long startedEpochMs = 0L;
         long pausedPositionMs = 0L;
         boolean paused = false;
+        boolean chunkPaused = false;
+        boolean disconnectPaused = false;
         boolean looping = false;
         final List<TrackInfo> queue = new ArrayList<>();
 
@@ -56,6 +72,33 @@ public final class ServerQueueManager {
             if (paused) return pausedPositionMs;
             return Math.max(0L, System.currentTimeMillis() - startedEpochMs);
         }
+
+        boolean isEmptyState() {
+            return current == null && queue.isEmpty() && !looping;
+        }
+    }
+
+    private static final class SavedState {
+        Map<String, SavedRoom> personalRooms = new HashMap<>();
+        List<SavedSpeaker> speakerRooms = new ArrayList<>();
+    }
+
+    private static final class SavedSpeaker {
+        String dimension;
+        int x;
+        int y;
+        int z;
+        SavedRoom room;
+    }
+
+    private static final class SavedRoom {
+        TrackInfo current;
+        long positionMs;
+        boolean paused;
+        boolean chunkPaused;
+        boolean disconnectPaused;
+        boolean looping;
+        List<TrackInfo> queue = new ArrayList<>();
     }
 
     private static final class JamSession {
@@ -75,6 +118,7 @@ public final class ServerQueueManager {
         }
     }
 
+    private static final QueueRoom EMPTY_ROOM = new QueueRoom();
     private static final QueueRoom GLOBAL_ROOM = new QueueRoom();
     private static final Map<UUID, QueueRoom> PERSONAL_ROOMS = new HashMap<>();
     private static final Map<SpeakerKey, QueueRoom> SPEAKER_ROOMS = new HashMap<>();
@@ -107,9 +151,11 @@ public final class ServerQueueManager {
                 new MWeb(), new TvHtml5Simply(), new AndroidVr(), new Ios(),
                 new WebEmbedded(), new Web(), new Music()
         ));
+        loadState();
     }
 
     public static void shutdown() {
+        saveState();
         if (resolverPool != null) resolverPool.shutdownNow();
         if (playerManager != null) playerManager.shutdown();
         PERSONAL_ROOMS.clear();
@@ -124,21 +170,161 @@ public final class ServerQueueManager {
         GLOBAL_ROOM.queue.clear();
     }
 
-    public static void onPlayerDisconnect(UUID playerId) {
-        PERSONAL_ROOMS.remove(playerId);
+    private static SavedRoom toSavedRoom(QueueRoom room) {
+        SavedRoom sr = new SavedRoom();
+        sr.current = room.current;
+        sr.positionMs = room.currentPositionMs();
+        sr.paused = room.paused;
+        sr.chunkPaused = room.chunkPaused;
+        sr.disconnectPaused = room.disconnectPaused;
+        sr.looping = room.looping;
+        sr.queue = new ArrayList<>(room.queue);
+        return sr;
+    }
+
+    private static QueueRoom fromSavedRoom(SavedRoom sr) {
+        QueueRoom room = new QueueRoom();
+        room.current = sr.current;
+        room.paused = sr.paused;
+        room.chunkPaused = sr.chunkPaused;
+        room.disconnectPaused = sr.disconnectPaused;
+        room.looping = sr.looping;
+        if (sr.queue != null) room.queue.addAll(sr.queue);
+        long pos = Math.max(0L, sr.positionMs);
+        if (room.paused) {
+            room.pausedPositionMs = pos;
+        } else if (room.current != null) {
+            room.startedEpochMs = System.currentTimeMillis() - pos;
+        }
+        return room;
+    }
+
+    private static void saveState() {
+        try {
+            SavedState state = new SavedState();
+            for (var entry : PERSONAL_ROOMS.entrySet()) {
+                if (!entry.getValue().isEmptyState()) {
+                    state.personalRooms.put(entry.getKey().toString(), toSavedRoom(entry.getValue()));
+                }
+            }
+            for (var entry : SPEAKER_ROOMS.entrySet()) {
+                if (!entry.getValue().isEmptyState()) {
+                    SpeakerKey key = entry.getKey();
+                    SavedSpeaker ss = new SavedSpeaker();
+                    ss.dimension = key.dimension().identifier().toString();
+                    ss.x = key.pos().getX();
+                    ss.y = key.pos().getY();
+                    ss.z = key.pos().getZ();
+                    ss.room = toSavedRoom(entry.getValue());
+                    state.speakerRooms.add(ss);
+                }
+            }
+            Files.createDirectories(STATE_PATH.getParent());
+            Files.writeString(STATE_PATH, GSON.toJson(state));
+        } catch (IOException e) {
+            LOGGER.error("Failed to save beatcraft-state.json", e);
+        }
+    }
+
+    private static void loadState() {
+        PERSONAL_ROOMS.clear();
+        SPEAKER_ROOMS.clear();
+        if (!Files.exists(STATE_PATH)) return;
+        try {
+            String json = Files.readString(STATE_PATH);
+            SavedState state = GSON.fromJson(json, SavedState.class);
+            if (state == null) return;
+            if (state.personalRooms != null) {
+                for (var entry : state.personalRooms.entrySet()) {
+                    try {
+                        UUID pid = UUID.fromString(entry.getKey());
+                        if (entry.getValue() != null) {
+                            PERSONAL_ROOMS.put(pid, fromSavedRoom(entry.getValue()));
+                        }
+                    } catch (IllegalArgumentException ignored) {
+                    }
+                }
+            }
+            if (state.speakerRooms != null) {
+                for (SavedSpeaker ss : state.speakerRooms) {
+                    if (ss == null || ss.dimension == null || ss.room == null) continue;
+                    Identifier dimId = Identifier.tryParse(ss.dimension);
+                    if (dimId == null) continue;
+                    ResourceKey<Level> dim = ResourceKey.create(Registries.DIMENSION, dimId);
+                    BlockPos pos = new BlockPos(ss.x, ss.y, ss.z);
+                    SPEAKER_ROOMS.put(new SpeakerKey(dim, pos), fromSavedRoom(ss.room));
+                }
+            }
+        } catch (IOException | JsonParseException e) {
+            LOGGER.error("Failed to load beatcraft-state.json", e);
+        }
+    }
+
+    public static void onPlayerReady(ServerPlayer player, MinecraftServer server) {
+        UUID pid = player.getUUID();
+        QueueRoom personal = PERSONAL_ROOMS.get(pid);
+        if (personal != null && !personal.isEmptyState()) {
+            if (personal.disconnectPaused) {
+                if (personal.current != null) {
+                    personal.startedEpochMs = System.currentTimeMillis() - personal.pausedPositionMs;
+                    personal.paused = false;
+                }
+                personal.disconnectPaused = false;
+                saveState();
+            }
+            PLAYER_ACTIVE_CHANNEL.put(pid, PlayMode.PERSONAL);
+            sendSync(player, buildPayload(PlayMode.PERSONAL, BlockPos.ZERO, true, personal), false);
+        }
+
+        double maxDistSq = Math.pow(ServerConfig.get().speakerRangeBlocks + 8, 2);
+        ResourceKey<Level> playerDim = player.level().dimension();
+        for (var entry : SPEAKER_ROOMS.entrySet()) {
+            SpeakerKey key = entry.getKey();
+            QueueRoom sRoom = entry.getValue();
+            if (sRoom.current != null && !sRoom.paused && playerDim.equals(key.dimension())) {
+                BlockPos pos = key.pos();
+                if (player.distanceToSqr(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5) <= maxDistSq) {
+                    sendSync(player, buildPayload(PlayMode.SPEAKER, pos, true, sRoom), GLOBAL_SUBSCRIBERS.contains(pid));
+                }
+            }
+        }
+    }
+
+    public static void onPlayerDisconnect(UUID playerId, MinecraftServer server) {
+        QueueRoom personal = PERSONAL_ROOMS.get(playerId);
+        if (personal != null && personal.current != null && !personal.paused) {
+            personal.pausedPositionMs = personal.currentPositionMs();
+            personal.paused = true;
+            personal.disconnectPaused = true;
+            saveState();
+        }
+
         GLOBAL_SUBSCRIBERS.remove(playerId);
         PLAYER_ACTIVE_CHANNEL.remove(playerId);
         LAST_SEARCH_MS.remove(playerId);
         LAST_CONTROL_MS.remove(playerId);
 
+        boolean jamChanged = false;
         UUID sid = PLAYER_JAM.remove(playerId);
         if (sid != null) {
             JamSession session = JAM_SESSIONS.get(sid);
             if (session != null) {
                 session.members.remove(playerId);
                 session.pendingRequests.remove(playerId);
+                jamChanged = true;
                 if (session.hostId.equals(playerId)) {
-                    for (UUID m : session.members) PLAYER_JAM.remove(m);
+                    for (UUID m : new ArrayList<>(session.members)) {
+                        PLAYER_JAM.remove(m);
+                        ServerPlayer member = server.getPlayerList().getPlayer(m);
+                        if (member != null) {
+                            member.sendSystemMessage(Component.literal("[BeatCraft] " + session.name + " ended (host disconnected)."));
+                            if (PLAYER_ACTIVE_CHANNEL.get(m) == PlayMode.JAM) {
+                                PLAYER_ACTIVE_CHANNEL.put(m, PlayMode.PERSONAL);
+                                QueueRoom pRoom = PERSONAL_ROOMS.computeIfAbsent(m, k -> new QueueRoom());
+                                sendSync(member, buildPayload(PlayMode.PERSONAL, BlockPos.ZERO, true, pRoom), false);
+                            }
+                        }
+                    }
                     JAM_SESSIONS.remove(sid);
                 }
             }
@@ -146,10 +332,27 @@ public final class ServerQueueManager {
         for (JamSession s : JAM_SESSIONS.values()) {
             s.pendingRequests.remove(playerId);
         }
+        if (jamChanged) {
+            broadcastJamList(server);
+        }
+    }
+
+    public static void onSpeakerBroken(ResourceKey<Level> dim, BlockPos pos, MinecraftServer server) {
+        SpeakerKey key = new SpeakerKey(dim, pos);
+        QueueRoom room = SPEAKER_ROOMS.remove(key);
+        if (room != null) {
+            room.current = null;
+            room.queue.clear();
+            room.paused = false;
+            room.chunkPaused = false;
+            room.pausedPositionMs = 0L;
+            broadcastRoom(null, PlayMode.SPEAKER, dim, pos, room, true, server);
+            saveState();
+        }
     }
 
     public static void syncSpeakerToPlayer(ServerPlayer player, BlockPos pos) {
-        QueueRoom room = SPEAKER_ROOMS.computeIfAbsent(new SpeakerKey(player.level().dimension(), pos), k -> new QueueRoom());
+        QueueRoom room = SPEAKER_ROOMS.getOrDefault(new SpeakerKey(player.level().dimension(), pos), EMPTY_ROOM);
         sendSync(player, buildPayload(PlayMode.SPEAKER, pos, false, room), GLOBAL_SUBSCRIBERS.contains(player.getUUID()));
     }
 
@@ -459,6 +662,8 @@ public final class ServerQueueManager {
             room.current = track;
             room.startedEpochMs = System.currentTimeMillis();
             room.paused = false;
+            room.chunkPaused = false;
+            room.disconnectPaused = false;
             room.pausedPositionMs = 0L;
         } else if (room.queue.size() < ServerConfig.get().maxQueueSize) {
             room.queue.add(track);
@@ -467,12 +672,15 @@ public final class ServerQueueManager {
         if (mode == PlayMode.PERSONAL) {
             PLAYER_ACTIVE_CHANNEL.put(player.getUUID(), PlayMode.PERSONAL);
             GLOBAL_SUBSCRIBERS.remove(player.getUUID());
+            saveState();
         } else if (mode == PlayMode.GLOBAL) {
             PLAYER_ACTIVE_CHANNEL.put(player.getUUID(), PlayMode.GLOBAL);
             GLOBAL_SUBSCRIBERS.add(player.getUUID());
         } else if (mode == PlayMode.JAM) {
             PLAYER_ACTIVE_CHANNEL.put(player.getUUID(), PlayMode.JAM);
             GLOBAL_SUBSCRIBERS.remove(player.getUUID());
+        } else if (mode == PlayMode.SPEAKER) {
+            saveState();
         }
 
         broadcastRoom(player, mode, dim, speakerPos, room, true, server);
@@ -480,7 +688,9 @@ public final class ServerQueueManager {
 
     private static void handleControl(ServerPlayer player, PlayMode mode, ResourceKey<Level> dim, BlockPos speakerPos, ControlAction action, int idx, MinecraftServer server) {
         if (action == ControlAction.REQUEST_SYNC) {
-            QueueRoom room = getRoom(player.getUUID(), mode, dim, speakerPos);
+            QueueRoom room = (mode == PlayMode.SPEAKER)
+                    ? SPEAKER_ROOMS.getOrDefault(new SpeakerKey(dim, speakerPos), EMPTY_ROOM)
+                    : getRoom(player.getUUID(), mode, dim, speakerPos);
             if (room != null) {
                 sendSync(player, buildPayload(mode, speakerPos, false, room), GLOBAL_SUBSCRIBERS.contains(player.getUUID()));
             }
@@ -505,6 +715,8 @@ public final class ServerQueueManager {
                         room.pausedPositionMs = room.currentPositionMs();
                         room.paused = true;
                     }
+                    room.chunkPaused = false;
+                    room.disconnectPaused = false;
                 }
             }
             case SKIP -> advanceRoom(room);
@@ -513,6 +725,9 @@ public final class ServerQueueManager {
                 room.queue.clear();
                 room.current = null;
                 room.paused = false;
+                room.chunkPaused = false;
+                room.disconnectPaused = false;
+                room.pausedPositionMs = 0L;
             }
             case REMOVE_AT -> {
                 if (idx >= 0 && idx < room.queue.size()) room.queue.remove(idx);
@@ -537,10 +752,15 @@ public final class ServerQueueManager {
                 return;
             }
         }
+        if (mode == PlayMode.PERSONAL || mode == PlayMode.SPEAKER) {
+            saveState();
+        }
         broadcastRoom(player, mode, dim, speakerPos, room, true, server);
     }
 
     private static void advanceRoom(QueueRoom room) {
+        room.chunkPaused = false;
+        room.disconnectPaused = false;
         if (room.looping && room.current != null) {
             room.startedEpochMs = System.currentTimeMillis();
             room.pausedPositionMs = 0L;
@@ -563,36 +783,81 @@ public final class ServerQueueManager {
 
     public static void tick(MinecraftServer server) {
         tickCounter++;
+        boolean stateDirty = false;
+
         checkAdvance(GLOBAL_ROOM, PlayMode.GLOBAL, Level.OVERWORLD, BlockPos.ZERO, null, server);
         for (var entry : PERSONAL_ROOMS.entrySet()) {
             ServerPlayer p = server.getPlayerList().getPlayer(entry.getKey());
-            if (p != null) checkAdvance(entry.getValue(), PlayMode.PERSONAL, p.level().dimension(), BlockPos.ZERO, p, server);
+            if (p != null) {
+                if (checkAdvance(entry.getValue(), PlayMode.PERSONAL, p.level().dimension(), BlockPos.ZERO, p, server)) {
+                    stateDirty = true;
+                }
+            }
         }
         for (JamSession s : JAM_SESSIONS.values()) {
             ServerPlayer host = server.getPlayerList().getPlayer(s.hostId);
             checkAdvance(s.room, PlayMode.JAM, Level.OVERWORLD, BlockPos.ZERO, host, server);
         }
+
         var it = SPEAKER_ROOMS.entrySet().iterator();
         while (it.hasNext()) {
             var entry = it.next();
             SpeakerKey key = entry.getKey();
+            QueueRoom room = entry.getValue();
             ServerLevel lvl = server.getLevel(key.dimension());
-            if (lvl != null && lvl.isLoaded(key.pos()) && !lvl.getBlockState(key.pos()).is(Blocks.JUKEBOX)) {
-                it.remove();
+
+            if (lvl == null || !lvl.isLoaded(key.pos())) {
+                if (room.current != null && !room.paused) {
+                    room.pausedPositionMs = room.currentPositionMs();
+                    room.paused = true;
+                    room.chunkPaused = true;
+                    stateDirty = true;
+                }
                 continue;
             }
-            checkAdvance(entry.getValue(), PlayMode.SPEAKER, key.dimension(), key.pos(), null, server);
-            if (tickCounter % 40 == 0 && entry.getValue().current != null && !entry.getValue().paused) {
-                broadcastRoom(null, PlayMode.SPEAKER, key.dimension(), key.pos(), entry.getValue(), true, server);
+
+            if (!lvl.getBlockState(key.pos()).is(Blocks.JUKEBOX)) {
+                room.current = null;
+                room.queue.clear();
+                room.paused = false;
+                room.chunkPaused = false;
+                room.pausedPositionMs = 0L;
+                broadcastRoom(null, PlayMode.SPEAKER, key.dimension(), key.pos(), room, true, server);
+                it.remove();
+                stateDirty = true;
+                continue;
             }
+
+            if (room.chunkPaused) {
+                if (room.current != null) {
+                    room.startedEpochMs = System.currentTimeMillis() - room.pausedPositionMs;
+                    room.paused = false;
+                }
+                room.chunkPaused = false;
+                stateDirty = true;
+                broadcastRoom(null, PlayMode.SPEAKER, key.dimension(), key.pos(), room, true, server);
+            }
+
+            if (checkAdvance(room, PlayMode.SPEAKER, key.dimension(), key.pos(), null, server)) {
+                stateDirty = true;
+            }
+            if (tickCounter % 40 == 0 && room.current != null && !room.paused) {
+                broadcastRoom(null, PlayMode.SPEAKER, key.dimension(), key.pos(), room, true, server);
+            }
+        }
+
+        if (stateDirty) {
+            saveState();
         }
     }
 
-    private static void checkAdvance(QueueRoom room, PlayMode mode, ResourceKey<Level> dim, BlockPos pos, ServerPlayer owner, MinecraftServer server) {
+    private static boolean checkAdvance(QueueRoom room, PlayMode mode, ResourceKey<Level> dim, BlockPos pos, ServerPlayer owner, MinecraftServer server) {
         if (room.current != null && !room.paused && room.currentPositionMs() >= room.current.durationMs()) {
             advanceRoom(room);
             broadcastRoom(owner, mode, dim, pos, room, true, server);
+            return true;
         }
+        return false;
     }
 
     private static SyncStatePayload buildPayload(PlayMode mode, BlockPos speakerPos, boolean forPlayback, QueueRoom room) {
