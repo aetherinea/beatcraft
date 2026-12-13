@@ -26,6 +26,8 @@ dependencies {
     implementation "net.fabricmc:fabric-loader:${project.loader_version}"
     implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
 
+    shade("com.tianscar.javasound:javasound-aac:0.9.8")
+
     shade("dev.arbjerg:lavaplayer:${project.lavaplayer_version}") {
         exclude group: 'org.slf4j'
         exclude group: 'commons-io'
