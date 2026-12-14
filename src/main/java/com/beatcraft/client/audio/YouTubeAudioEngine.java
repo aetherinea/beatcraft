@@ -116,6 +116,8 @@ public final class YouTubeAudioEngine {
         volatile boolean destroyed = false;
         volatile String activeVideoId = "";
         volatile int activeTrackSeq = -1;
+        volatile int activeModeOrdinal = -1;
+        volatile boolean audioStarted = false;
         final AtomicLong playGeneration = new AtomicLong(0L);
         int openAlFailCount = 0;
         volatile long pureJavaStartEpochMs = 0L;
@@ -175,6 +177,10 @@ public final class YouTubeAudioEngine {
         }
 
         float stepSmoothedGain(float maxStep) {
+            if (!audioStarted) {
+                smoothedGain = 0.0f;
+                return 0.0f;
+            }
             float target = targetMixGain();
             float cur = smoothedGain;
             float diff = target - cur;
@@ -187,6 +193,7 @@ public final class YouTubeAudioEngine {
         }
 
         void updateOpenAlGain() {
+            audioStarted = true;
             float gain = stepSmoothedGain(0.05f);
             synchronized (OPENAL_LOCK) {
                 if (alSource != 0) {
@@ -206,6 +213,8 @@ public final class YouTubeAudioEngine {
         void stop() {
             activeVideoId = "";
             activeTrackSeq = -1;
+            activeModeOrdinal = -1;
+            audioStarted = false;
             playGeneration.incrementAndGet();
             statusText = "";
             sync = null;
@@ -228,6 +237,7 @@ public final class YouTubeAudioEngine {
         }
 
         void flushAudio() {
+            audioStarted = false;
             smoothedGain = 0.0f;
             synchronized (audioLock) {
                 if (line != null) line.flush();
@@ -238,14 +248,14 @@ public final class YouTubeAudioEngine {
                         if (AL10.alIsSource(alSource)) {
                             AL10.alSourcef(alSource, AL10.AL_GAIN, 0.0f);
                             AL10.alSourceStop(alSource);
-                            int queued = AL10.alGetSourcei(alSource, AL10.AL_BUFFERS_QUEUED);
-                            while (queued-- > 0) {
-                                AL10.alSourceUnqueueBuffers(alSource);
-                            }
+                            AL10.alDeleteSources(alSource);
                         }
-                        nextInitialBuffer = 0;
+                        if (alBuffers != null) AL10.alDeleteBuffers(alBuffers);
                     } catch (Throwable ignored) {}
+                    alSource = 0;
+                    alBuffers = null;
                 }
+                nextInitialBuffer = 0;
             }
         }
 
@@ -336,6 +346,7 @@ public final class YouTubeAudioEngine {
                     if (!running || destroyed || gen != playGeneration.get() || paused) return;
                     ready = initOpenAl();
                     if (ready) {
+                        audioStarted = true;
                         AL10.alSourcef(alSource, AL10.AL_GAIN, stepSmoothedGain(0.03f));
                         int processed = AL10.alGetSourcei(alSource, AL10.AL_BUFFERS_PROCESSED);
                         if (processed > 0) {
@@ -370,7 +381,8 @@ public final class YouTubeAudioEngine {
             int format = (channels == 1) ? AL10.AL_FORMAT_MONO16 : AL10.AL_FORMAT_STEREO16;
             AL10.alBufferData(buf, format, direct, sampleRate);
             AL10.alSourceQueueBuffers(alSource, buf);
-            if (AL10.alGetSourcei(alSource, AL10.AL_SOURCE_STATE) != AL10.AL_PLAYING) {
+            if (AL10.alGetSourcei(alSource, AL10.AL_SOURCE_STATE) != AL10.AL_PLAYING
+                    && (nextInitialBuffer >= 3 || AL10.alGetSourcei(alSource, AL10.AL_BUFFERS_QUEUED) >= 3)) {
                 AL10.alSourcePlay(alSource);
             }
             if (AL10.alGetError() != AL10.AL_NO_ERROR) {
@@ -382,6 +394,16 @@ public final class YouTubeAudioEngine {
                 alSource = 0;
                 alBuffers = null;
                 nextInitialBuffer = 0;
+            }
+        }
+
+        void ensureOpenAlPlaying() {
+            synchronized (OPENAL_LOCK) {
+                if (alSource != 0 && AL10.alIsSource(alSource)
+                        && AL10.alGetSourcei(alSource, AL10.AL_BUFFERS_QUEUED) > 0
+                        && AL10.alGetSourcei(alSource, AL10.AL_SOURCE_STATE) != AL10.AL_PLAYING) {
+                    AL10.alSourcePlay(alSource);
+                }
             }
         }
 
@@ -655,7 +677,8 @@ public final class YouTubeAudioEngine {
         long targetPos = sync.paused() ? sync.positionMs() : sync.positionMs() + elapsed;
 
         boolean trackChanged = !sync.currentTrack().videoId().equals(ch.activeVideoId)
-                || sync.trackSeq() != ch.activeTrackSeq;
+                || sync.trackSeq() != ch.activeTrackSeq
+                || (!isSpeaker && sync.modeOrdinal() != ch.activeModeOrdinal);
 
         if (!nativeDecodersAvailable) {
             boolean wasPaused = ch.paused;
@@ -674,6 +697,8 @@ public final class YouTubeAudioEngine {
                 long retryAt = FAILED_RESOLVE_UNTIL_MS.getOrDefault(vid, 0L);
                 if (System.currentTimeMillis() >= retryAt) {
                     ch.activeTrackSeq = sync.trackSeq();
+            ch.activeModeOrdinal = sync.modeOrdinal();
+                    ch.activeModeOrdinal = sync.modeOrdinal();
                     startPureJavaTrack(ch, vid, targetPos);
                 }
             }
@@ -864,6 +889,7 @@ public final class YouTubeAudioEngine {
                         if (eof) break;
                     }
                     if (running && gen == ch.playGeneration.get()) {
+                        ch.ensureOpenAlPlaying();
                         ch.pureJavaFinished = true;
                     }
                 }
