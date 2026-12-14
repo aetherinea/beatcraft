@@ -468,6 +468,7 @@ public final class YouTubeAudioEngine {
     public static void stopPlayback() {
         latestSync = null;
         globalSubscribed = false;
+        currentDimensionId = "unknown";
         viewSyncByMode.clear();
         speakerViewSync.clear();
         MUTED_SOURCES.clear();
@@ -498,6 +499,10 @@ public final class YouTubeAudioEngine {
     }
 
     private static String currentDimId() {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.level != null) {
+            currentDimensionId = mc.level.dimension().identifier().toString();
+        }
         return currentDimensionId;
     }
 
@@ -603,6 +608,16 @@ public final class YouTubeAudioEngine {
         if (!sync.hasTrack() || sync.currentTrack().videoId().isEmpty()) {
             AudioChannel ch = CHANNELS.remove(channelKey);
             if (ch != null) ch.destroy();
+            if (isSpeaker && sync.speakerPos() != null) {
+                var cit = CHANNELS.entrySet().iterator();
+                while (cit.hasNext()) {
+                    AudioChannel other = cit.next().getValue();
+                    if (other.isSpeaker && sync.speakerPos().equals(other.speakerPos)) {
+                        other.destroy();
+                        cit.remove();
+                    }
+                }
+            }
             if (!isSpeaker) {
                 latestSync = null;
             }

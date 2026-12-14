@@ -32,7 +32,7 @@ public final class ModCheckHandler {
             .getModContainer("beatcraft")
             .map(c -> c.getMetadata().getVersion().getFriendlyString())
             .filter(v -> !v.contains("${"))
-            .orElse("1.0.2");
+            .orElse("1.0.3");
 
     private static final Set<UUID> MODDED_PLAYERS = ConcurrentHashMap.newKeySet();
     private static final Map<UUID, Integer> PENDING_CHECKS = new ConcurrentHashMap<>();
