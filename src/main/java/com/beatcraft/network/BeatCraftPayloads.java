@@ -370,29 +370,12 @@ public final class BeatCraftPayloads {
         @Override public Type<? extends CustomPacketPayload> type() { return TYPE; }
     }
 
-    public record ClientErrorReportPayload(String videoId, String sourceKey, String errorSummary) implements CustomPacketPayload {
-        public ClientErrorReportPayload {
-            videoId = clampStr(videoId, 32);
-            sourceKey = clampStr(sourceKey, 96);
-            errorSummary = clampStr(errorSummary, 512);
-        }
-        public static final Type<ClientErrorReportPayload> TYPE = new Type<>(Identifier.fromNamespaceAndPath("beatcraft", "client_error_report"));
-        public static final StreamCodec<RegistryFriendlyByteBuf, ClientErrorReportPayload> CODEC = StreamCodec.composite(
-                ByteBufCodecs.stringUtf8(32), ClientErrorReportPayload::videoId,
-                ByteBufCodecs.stringUtf8(96), ClientErrorReportPayload::sourceKey,
-                ByteBufCodecs.stringUtf8(512), ClientErrorReportPayload::errorSummary,
-                ClientErrorReportPayload::new
-        );
-        @Override public Type<? extends CustomPacketPayload> type() { return TYPE; }
-    }
-
     public static void registerAll() {
         PayloadTypeRegistry.serverboundPlay().register(ClientHelloPayload.TYPE, ClientHelloPayload.CODEC);
         PayloadTypeRegistry.serverboundPlay().register(SearchRequestPayload.TYPE, SearchRequestPayload.CODEC);
         PayloadTypeRegistry.serverboundPlay().register(ControlActionPayload.TYPE, ControlActionPayload.CODEC);
         PayloadTypeRegistry.serverboundPlay().register(JamActionPayload.TYPE, JamActionPayload.CODEC);
         PayloadTypeRegistry.serverboundPlay().register(PlaylistActionPayload.TYPE, PlaylistActionPayload.CODEC);
-        PayloadTypeRegistry.serverboundPlay().register(ClientErrorReportPayload.TYPE, ClientErrorReportPayload.CODEC);
         PayloadTypeRegistry.serverboundPlay().register(ClientErrorReportPayload.TYPE, ClientErrorReportPayload.CODEC);
 
         PayloadTypeRegistry.clientboundPlay().register(SyncStatePayload.TYPE, SyncStatePayload.CODEC);
