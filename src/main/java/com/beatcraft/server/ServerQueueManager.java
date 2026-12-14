@@ -138,6 +138,8 @@ public final class ServerQueueManager {
     private static final Set<UUID> GLOBAL_SUBSCRIBERS = new HashSet<>();
     private static final Map<UUID, Long> LAST_SEARCH_MS = new HashMap<>();
     private static final Map<UUID, Long> LAST_CONTROL_MS = new HashMap<>();
+    private static final Map<String, Long> LAST_CLIENT_ERROR_MS = new HashMap<>();
+    private static final List<Map<String, Object>> RECENT_CLIENT_ERRORS = new ArrayList<>();
 
     private ServerQueueManager() {}
 
@@ -200,6 +202,8 @@ public final class ServerQueueManager {
         GLOBAL_SUBSCRIBERS.clear();
         LAST_SEARCH_MS.clear();
         LAST_CONTROL_MS.clear();
+        LAST_CLIENT_ERROR_MS.clear();
+        RECENT_CLIENT_ERRORS.clear();
         GLOBAL_ROOM.current = null;
         GLOBAL_ROOM.queue.clear();
         GLOBAL_ROOM.paused = false;
@@ -339,6 +343,7 @@ public final class ServerQueueManager {
             metrics.put("activePlayingJukeboxes", activePlaying);
             metrics.put("pausedJukeboxes", pausedCount);
             metrics.put("jukeboxes", speakers);
+            metrics.put("recentClientErrors", new ArrayList<>(RECENT_CLIENT_ERRORS));
 
             Files.createDirectories(metricsPath.getParent());
             Path tmp = metricsPath.resolveSibling("beatcraft-metrics.json.tmp");
@@ -543,7 +548,46 @@ public final class ServerQueueManager {
         sendSync(player, buildPayload(PlayMode.SPEAKER, pos, false, room), GLOBAL_SUBSCRIBERS.contains(player.getUUID()));
     }
 
+    private static String sanitizeLogField(String s, int maxLen) {
+        if (s == null) return "";
+        String cleaned = s.replaceAll("[\\r\\n\\t\\p{Cntrl}]+", " ").trim();
+        return cleaned.length() > maxLen ? cleaned.substring(0, maxLen) : cleaned;
+    }
+
     public static void registerNetworking() {
+        ServerPlayNetworking.registerGlobalReceiver(ClientErrorReportPayload.TYPE, (payload, context) ->
+                context.server().execute(() -> {
+                    ServerPlayer player = context.player();
+                    if (!ModCheckHandler.isModded(player.getUUID())) return;
+                    String vid = sanitizeLogField(payload.videoId(), 32);
+                    String srcKey = sanitizeLogField(payload.sourceKey(), 96);
+                    String err = sanitizeLogField(payload.errorSummary(), 512);
+                    if (err.isEmpty()) return;
+
+                    long now = System.currentTimeMillis();
+                    String dedupeKey = player.getUUID() + "|" + vid + "|" + err;
+                    Long prev = LAST_CLIENT_ERROR_MS.get(dedupeKey);
+                    if (prev != null && now - prev < 30_000L) return;
+                    if (LAST_CLIENT_ERROR_MS.size() > 512) LAST_CLIENT_ERROR_MS.clear();
+                    LAST_CLIENT_ERROR_MS.put(dedupeKey, now);
+
+                    String playerName = player.getName().getString();
+                    LOGGER.warn("[BeatCraft-ClientError] player={} source={} videoId={} error={}",
+                            playerName, srcKey, vid, err);
+
+                    Map<String, Object> entry = new LinkedHashMap<>();
+                    entry.put("time", java.time.Instant.now().toString());
+                    entry.put("player", playerName);
+                    entry.put("source", srcKey);
+                    entry.put("videoId", vid);
+                    entry.put("error", err);
+                    RECENT_CLIENT_ERRORS.add(entry);
+                    while (RECENT_CLIENT_ERRORS.size() > 30) {
+                        RECENT_CLIENT_ERRORS.remove(0);
+                    }
+                    writeMetrics(true);
+                })
+        );
         ServerPlayNetworking.registerGlobalReceiver(SearchRequestPayload.TYPE, (payload, context) ->
                 context.server().execute(() -> {
                     ServerPlayer player = context.player();

@@ -1,6 +1,8 @@
 package com.beatcraft.client.audio;
 
+import com.beatcraft.network.BeatCraftPayloads.ClientErrorReportPayload;
 import com.beatcraft.network.BeatCraftPayloads.JamStatePayload;
+import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
 import com.beatcraft.network.BeatCraftPayloads.PlaylistDetailPayload;
 import com.beatcraft.network.BeatCraftPayloads.PlaylistSummary;
 import com.beatcraft.network.BeatCraftPayloads.PlayMode;
@@ -86,6 +88,7 @@ public final class YouTubeAudioEngine {
     private static final Map<PlayMode, SyncStatePayload> viewSyncByMode = new ConcurrentHashMap<>();
     private static final Map<String, SyncStatePayload> speakerViewSync = new ConcurrentHashMap<>();
     private static final Map<String, Long> FAILED_RESOLVE_UNTIL_MS = new ConcurrentHashMap<>();
+    private static final Map<String, Long> LAST_REPORTED_ERROR_MS = new ConcurrentHashMap<>();
     private static int clientTickCounter = 0;
     private static volatile JamStatePayload latestJamState = null;
     private static volatile boolean globalSubscribed = false;
@@ -140,6 +143,7 @@ public final class YouTubeAudioEngine {
                     public void onTrackException(AudioPlayer p, AudioTrack track, FriendlyException exception) {
                         LOGGER.error("Playback exception for {} on {}", track.getIdentifier(), key, exception);
                         statusText = "Stream error (check log)";
+                        reportClientError(track.getIdentifier(), key, "Lavaplayer playback exception: " + exception.getMessage());
                     }
 
                     @Override
@@ -473,6 +477,7 @@ public final class YouTubeAudioEngine {
         speakerViewSync.clear();
         MUTED_SOURCES.clear();
         FAILED_RESOLVE_UNTIL_MS.clear();
+        LAST_REPORTED_ERROR_MS.clear();
         latestJamState = null;
         lastSearchResults = List.of();
         latestPlaylists = List.of();
@@ -715,6 +720,7 @@ public final class YouTubeAudioEngine {
                 @Override public void noMatches() {
                     if (gen == ch.playGeneration.get() && requestedId.equals(ch.activeVideoId)) {
                         ch.statusText = "Stream unavailable";
+                        reportClientError(requestedId, channelKey, "Lavaplayer noMatches");
                         ch.activeVideoId = "";
                         FAILED_RESOLVE_UNTIL_MS.put(requestedId, System.currentTimeMillis() + 10000L);
                     }
@@ -723,6 +729,7 @@ public final class YouTubeAudioEngine {
                     LOGGER.error("Failed to load YouTube audio on {} for {}", channelKey, requestedId, exception);
                     if (gen == ch.playGeneration.get() && requestedId.equals(ch.activeVideoId)) {
                         ch.statusText = "Load failed (check log)";
+                        reportClientError(requestedId, channelKey, "Lavaplayer loadFailed: " + exception.getMessage());
                         ch.activeVideoId = "";
                         FAILED_RESOLVE_UNTIL_MS.put(requestedId, System.currentTimeMillis() + 10000L);
                     }
@@ -759,13 +766,16 @@ public final class YouTubeAudioEngine {
     private static void runPureJavaTrack(AudioChannel ch, String videoId, long initialTargetPosMs, long gen) {
         Path tempFile = null;
         try {
-            List<StreamCandidate> candidates = resolvePureJavaStreamUrls(videoId, ch, gen);
+            StringBuilder diag = new StringBuilder();
+            List<StreamCandidate> candidates = resolvePureJavaStreamUrls(videoId, ch, gen, diag);
             LOGGER.info("Pure-Java [{}] resolved {} stream candidates for {}", ch.key, candidates.size(), videoId);
             if (candidates.isEmpty()) {
                 if (gen == ch.playGeneration.get()) {
                     ch.statusText = "Stream unavailable";
                     ch.activeVideoId = "";
                     FAILED_RESOLVE_UNTIL_MS.put(videoId, System.currentTimeMillis() + 10000L);
+                    String summary = diag.length() > 0 ? diag.toString() : "no stream candidates";
+                    reportClientError(videoId, ch.key, "0 stream candidates: " + summary);
                 }
                 return;
             }
@@ -784,6 +794,7 @@ public final class YouTubeAudioEngine {
                 if (gen == ch.playGeneration.get() && running) {
                     ch.statusText = "Stream download failed";
                     ch.activeVideoId = "";
+                    reportClientError(videoId, ch.key, "Stream download failed (HTTP/network)");
                     FAILED_RESOLVE_UNTIL_MS.put(videoId, System.currentTimeMillis() + 10000L);
                 }
                 return;
@@ -863,6 +874,7 @@ public final class YouTubeAudioEngine {
             if (gen == ch.playGeneration.get()) {
                 LOGGER.error("Pure-Java [{}] playback error for {}", ch.key, videoId, t);
                 ch.statusText = "Audio error (check log)";
+                reportClientError(videoId, ch.key, "Pure-Java playback error: " + t.toString());
                 ch.activeVideoId = "";
                 FAILED_RESOLVE_UNTIL_MS.put(videoId, System.currentTimeMillis() + 10000L);
             }
@@ -873,9 +885,34 @@ public final class YouTubeAudioEngine {
         }
     }
 
+    private static void reportClientError(String videoId, String sourceKey, String errorSummary) {
+        try {
+            if (errorSummary == null || errorSummary.isBlank()) return;
+            long now = System.currentTimeMillis();
+            String key = (videoId == null ? "" : videoId) + "|" + errorSummary;
+            Long prev = LAST_REPORTED_ERROR_MS.get(key);
+            if (prev != null && now - prev < 25_000L) return;
+            if (LAST_REPORTED_ERROR_MS.size() > 128) LAST_REPORTED_ERROR_MS.clear();
+            LAST_REPORTED_ERROR_MS.put(key, now);
+
+            Minecraft mc = Minecraft.getInstance();
+            if (mc != null && mc.getConnection() != null) {
+                mc.execute(() -> {
+                    if (mc.getConnection() != null) {
+                        ClientPlayNetworking.send(new ClientErrorReportPayload(
+                                videoId == null ? "" : videoId,
+                                sourceKey == null ? "" : sourceKey,
+                                errorSummary
+                        ));
+                    }
+                });
+            }
+        } catch (Throwable ignored) {}
+    }
+
     private record StreamCandidate(String clientName, String url, String userAgent, String origin) {}
 
-    private static List<StreamCandidate> resolvePureJavaStreamUrls(String videoId, AudioChannel ch, long gen) throws InterruptedException {
+    private static List<StreamCandidate> resolvePureJavaStreamUrls(String videoId, AudioChannel ch, long gen, StringBuilder diag) throws InterruptedException {
         List<StreamCandidate> results = new ArrayList<>();
         String playerUrl = null;
         Integer sts = null;
@@ -899,11 +936,11 @@ public final class YouTubeAudioEngine {
             ctx.addProperty("osName", "Android");
             ctx.addProperty("osVersion", "13");
             String ua = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Mobile Safari/537.36";
-            collectStreamsFromPlayer("MWEB", videoId, ctx, ua, "https://m.youtube.com", playerUrl, sts, null, results);
+            collectStreamsFromPlayer("MWEB", videoId, ctx, ua, "https://m.youtube.com", playerUrl, sts, null, results, diag);
         } catch (InterruptedException e) {
             throw e;
         } catch (Exception e) {
-            LOGGER.warn("MWEB player fetch failed: {}", e.getMessage());
+            LOGGER.warn("MWEB player fetch failed: {}", e.toString()); if (diag.length() > 0) diag.append("; "); diag.append("MWEB:").append(e.getClass().getSimpleName());
         }
         if (!running || gen != ch.playGeneration.get()) return results;
 
@@ -915,11 +952,11 @@ public final class YouTubeAudioEngine {
             JsonObject thirdParty = new JsonObject();
             thirdParty.addProperty("embedUrl", "https://www.youtube.com/");
             String ua = "Mozilla/5.0 (SMART-TV; Linux; Tizen 6.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/6.0 TV Safari/538.1";
-            collectStreamsFromPlayer("TVHTML5", videoId, ctx, ua, "https://www.youtube.com", playerUrl, sts, thirdParty, results);
+            collectStreamsFromPlayer("TVHTML5", videoId, ctx, ua, "https://www.youtube.com", playerUrl, sts, thirdParty, results, diag);
         } catch (InterruptedException e) {
             throw e;
         } catch (Exception e) {
-            LOGGER.warn("TVHTML5 player fetch failed: {}", e.getMessage());
+            LOGGER.warn("TVHTML5 player fetch failed: {}", e.toString()); if (diag.length() > 0) diag.append("; "); diag.append("TVHTML5:").append(e.getClass().getSimpleName());
         }
         if (!running || gen != ch.playGeneration.get()) return results;
 
@@ -934,11 +971,29 @@ public final class YouTubeAudioEngine {
             ctx.addProperty("deviceMake", "Oculus");
             ctx.addProperty("deviceModel", "Quest 3");
             String ua = "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
-            collectStreamsFromPlayer("ANDROID_VR", videoId, ctx, ua, null, playerUrl, null, null, results);
+            collectStreamsFromPlayer("ANDROID_VR", videoId, ctx, ua, null, playerUrl, null, null, results, diag);
         } catch (InterruptedException e) {
             throw e;
         } catch (Exception e) {
-            LOGGER.warn("ANDROID_VR player fetch failed: {}", e.getMessage());
+            LOGGER.warn("ANDROID_VR player fetch failed: {}", e.toString()); if (diag.length() > 0) diag.append("; "); diag.append("VR:").append(e.getClass().getSimpleName());
+        }
+        if (!running || gen != ch.playGeneration.get() || !results.isEmpty()) return results;
+
+        // 4. IOS fallback
+        try {
+            JsonObject ctx = new JsonObject();
+            ctx.addProperty("clientName", "IOS");
+            ctx.addProperty("clientVersion", "20.10.4");
+            ctx.addProperty("deviceMake", "Apple");
+            ctx.addProperty("deviceModel", "iPhone16,2");
+            ctx.addProperty("osName", "iPhone");
+            ctx.addProperty("osVersion", "18.3.2.22D82");
+            String ua = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+            collectStreamsFromPlayer("IOS", videoId, ctx, ua, null, playerUrl, null, null, results, diag);
+        } catch (InterruptedException e) {
+            throw e;
+        } catch (Exception e) {
+            LOGGER.warn("IOS player fetch failed: {}", e.toString()); if (diag.length() > 0) diag.append("; "); diag.append("IOS:").append(e.getClass().getSimpleName());
         }
 
         return results;
@@ -952,6 +1007,7 @@ public final class YouTubeAudioEngine {
             HttpRequest req = HttpRequest.newBuilder(URI.create(pageUrl))
                     .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36")
                     .header("Accept-Language", "en-US,en;q=0.9")
+                    .timeout(Duration.ofSeconds(15))
                     .GET()
                     .build();
             HttpResponse<String> resp = HTTP.send(req, HttpResponse.BodyHandlers.ofString());
@@ -965,7 +1021,7 @@ public final class YouTubeAudioEngine {
 
     private static void collectStreamsFromPlayer(String name, String videoId, JsonObject clientCtx, String userAgent,
                                                  String origin, String playerUrl, Integer sts, JsonObject thirdParty,
-                                                 List<StreamCandidate> out) throws Exception {
+                                                 List<StreamCandidate> out, StringBuilder diag) throws Exception {
         JsonObject root = new JsonObject();
         JsonObject context = new JsonObject();
         context.add("client", clientCtx);
@@ -988,13 +1044,29 @@ public final class YouTubeAudioEngine {
         if (origin != null) {
             reqBuilder.header("Origin", origin).header("Referer", origin + "/");
         }
-        HttpRequest req = reqBuilder.POST(HttpRequest.BodyPublishers.ofString(root.toString())).build();
+        HttpRequest req = reqBuilder.timeout(Duration.ofSeconds(15))
+                .POST(HttpRequest.BodyPublishers.ofString(root.toString())).build();
 
         HttpResponse<String> resp = HTTP.send(req, HttpResponse.BodyHandlers.ofString());
-        if (resp.statusCode() != 200) return;
+        if (resp.statusCode() != 200) {
+            LOGGER.warn("Pure-Java {} player HTTP {} for {}", name, resp.statusCode(), videoId);
+            if (diag != null) { if (diag.length() > 0) diag.append("; "); diag.append(name).append(":HTTP ").append(resp.statusCode()); }
+            return;
+        }
 
         JsonObject json = JsonParser.parseString(resp.body()).getAsJsonObject();
-        if (!json.has("streamingData")) return;
+        if (!json.has("streamingData")) {
+            String status = "";
+            String reason = "";
+            if (json.has("playabilityStatus") && json.get("playabilityStatus").isJsonObject()) {
+                JsonObject ps = json.getAsJsonObject("playabilityStatus");
+                status = ps.has("status") ? ps.get("status").getAsString() : "";
+                reason = ps.has("reason") ? ps.get("reason").getAsString() : "";
+            }
+            LOGGER.warn("Pure-Java {} returned no streamingData for {} (status={}, reason={})", name, videoId, status, reason);
+            if (diag != null) { if (diag.length() > 0) diag.append("; "); diag.append(name).append(":").append(status).append(reason.isEmpty() ? "" : "(" + reason + ")"); }
+            return;
+        }
         JsonObject streaming = json.getAsJsonObject("streamingData");
 
         List<JsonObject> mp4Audio = new ArrayList<>();
@@ -1072,6 +1144,7 @@ public final class YouTubeAudioEngine {
             HttpRequest req = HttpRequest.newBuilder(URI.create(REMOTE_CIPHER_URL + "/get_sts"))
                     .header("Content-Type", "application/json")
                     .header("User-Agent", "beatcraft")
+                    .timeout(Duration.ofSeconds(12))
                     .POST(HttpRequest.BodyPublishers.ofString(body.toString()))
                     .build();
             HttpResponse<String> resp = HTTP.send(req, HttpResponse.BodyHandlers.ofString());
@@ -1082,7 +1155,7 @@ public final class YouTubeAudioEngine {
                 }
             }
         } catch (Exception e) {
-            LOGGER.warn("Remote cipher /get_sts failed: {}", e.getMessage());
+            LOGGER.warn("Remote cipher /get_sts failed: {}", e.toString());
         }
         return null;
     }
@@ -1098,6 +1171,7 @@ public final class YouTubeAudioEngine {
             HttpRequest req = HttpRequest.newBuilder(URI.create(REMOTE_CIPHER_URL + "/resolve_url"))
                     .header("Content-Type", "application/json")
                     .header("User-Agent", "beatcraft")
+                    .timeout(Duration.ofSeconds(12))
                     .POST(HttpRequest.BodyPublishers.ofString(body.toString()))
                     .build();
             HttpResponse<String> resp = HTTP.send(req, HttpResponse.BodyHandlers.ofString());
@@ -1108,7 +1182,7 @@ public final class YouTubeAudioEngine {
                 }
             }
         } catch (Exception e) {
-            LOGGER.warn("Remote cipher resolve_url failed: {}", e.getMessage());
+            LOGGER.warn("Remote cipher resolve_url failed: {}", e.toString());
         }
         return null;
     }
