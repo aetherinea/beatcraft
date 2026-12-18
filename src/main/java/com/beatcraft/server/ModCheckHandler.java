@@ -36,7 +36,7 @@ public final class ModCheckHandler {
             .getModContainer("beatcraft")
             .map(c -> c.getMetadata().getVersion().getFriendlyString())
             .filter(v -> !v.contains("${"))
-            .orElse("1.0.9");
+            .orElse("1.0.10");
 
     private static final Identifier EARLY_CONFIG_PHASE = Identifier.fromNamespaceAndPath("beatcraft", "early_config_check");
     private static final Identifier EARLY_JOIN_PHASE = Identifier.fromNamespaceAndPath("beatcraft", "early_mod_check");
@@ -46,8 +46,8 @@ public final class ModCheckHandler {
     private ModCheckHandler() {}
 
     public static void register() {
-        ServerConfigurationConnectionEvents.CONFIGURE.addPhaseOrdering(EARLY_CONFIG_PHASE, Event.DEFAULT_PHASE);
-        ServerConfigurationConnectionEvents.CONFIGURE.register(EARLY_CONFIG_PHASE, (handler, server) -> {
+        ServerConfigurationConnectionEvents.BEFORE_CONFIGURE.addPhaseOrdering(EARLY_CONFIG_PHASE, Event.DEFAULT_PHASE);
+        ServerConfigurationConnectionEvents.BEFORE_CONFIGURE.register(EARLY_CONFIG_PHASE, (handler, server) -> {
             ServerConfig cfg = ServerConfig.get();
             if (cfg.kickIfMissingMod && !ServerConfigurationNetworking.canSend(handler, BeatCraftPayloads.ConfigCheckPayload.TYPE)) {
                 handler.disconnect(buildMissingModDisconnectMessage(cfg));
