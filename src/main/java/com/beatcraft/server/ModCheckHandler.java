@@ -2,7 +2,9 @@ package com.beatcraft.server;
 
 import com.beatcraft.config.ServerConfig;
 import com.beatcraft.network.BeatCraftPayloads;
+import net.fabricmc.fabric.api.event.Event;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
+import net.minecraft.resources.Identifier;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.core.Holder;
@@ -32,8 +34,9 @@ public final class ModCheckHandler {
             .getModContainer("beatcraft")
             .map(c -> c.getMetadata().getVersion().getFriendlyString())
             .filter(v -> !v.contains("${"))
-            .orElse("1.0.7");
+            .orElse("1.0.8");
 
+    private static final Identifier EARLY_JOIN_PHASE = Identifier.fromNamespaceAndPath("beatcraft", "early_mod_check");
     private static final Set<UUID> MODDED_PLAYERS = ConcurrentHashMap.newKeySet();
     private static final Map<UUID, Integer> PENDING_CHECKS = new ConcurrentHashMap<>();
 
@@ -56,10 +59,20 @@ public final class ModCheckHandler {
                 })
         );
 
-        ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> {
-            UUID id = handler.getPlayer().getUUID();
+        ServerPlayConnectionEvents.JOIN.addPhaseOrdering(EARLY_JOIN_PHASE, Event.DEFAULT_PHASE);
+        ServerPlayConnectionEvents.JOIN.register(EARLY_JOIN_PHASE, (handler, sender, server) -> {
+            ServerPlayer player = handler.getPlayer();
+            UUID id = player.getUUID();
             MODDED_PLAYERS.remove(id);
-            PENDING_CHECKS.put(id, ServerConfig.get().checkDelayTicks);
+
+            ServerConfig cfg = ServerConfig.get();
+            if (cfg.kickIfMissingMod && !ServerPlayNetworking.canSend(player, BeatCraftPayloads.SyncStatePayload.TYPE)) {
+                PENDING_CHECKS.remove(id);
+                handler.disconnect(buildMissingModDisconnectMessage(cfg));
+                return;
+            }
+
+            PENDING_CHECKS.put(id, cfg.checkDelayTicks);
         });
 
         ServerPlayConnectionEvents.DISCONNECT.register((handler, server) -> {
@@ -122,6 +135,15 @@ public final class ModCheckHandler {
         } catch (NumberFormatException e) {
             return 0;
         }
+    }
+
+    private static Component buildMissingModDisconnectMessage(ServerConfig cfg) {
+        return Component.literal(
+                cfg.promptTitle + "\n\n"
+                        + cfg.promptMessage + "\n\n"
+                        + cfg.downloadButtonLabel + ":\n"
+                        + cfg.downloadModsUrl
+        );
     }
 
     private static void showInstallDialog(ServerPlayer player) {

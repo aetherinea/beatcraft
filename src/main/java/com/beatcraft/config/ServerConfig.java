@@ -31,6 +31,7 @@ public class ServerConfig {
     public String promptMessage = DEFAULT_MSG;
     public String downloadButtonLabel = DEFAULT_BTN;
     public boolean checkModVersion = true;
+    public boolean kickIfMissingMod = true;
     public String updatePromptTitle = DEFAULT_UPDATE_TITLE;
     public String updatePromptMessage = DEFAULT_UPDATE_MSG;
     public String updateButtonLabel = DEFAULT_UPDATE_BTN;
