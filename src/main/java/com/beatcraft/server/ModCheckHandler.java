@@ -3,6 +3,8 @@ package com.beatcraft.server;
 import com.beatcraft.config.ServerConfig;
 import com.beatcraft.network.BeatCraftPayloads;
 import net.fabricmc.fabric.api.event.Event;
+import net.fabricmc.fabric.api.networking.v1.ServerConfigurationConnectionEvents;
+import net.fabricmc.fabric.api.networking.v1.ServerConfigurationNetworking;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
 import net.minecraft.resources.Identifier;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
@@ -34,8 +36,9 @@ public final class ModCheckHandler {
             .getModContainer("beatcraft")
             .map(c -> c.getMetadata().getVersion().getFriendlyString())
             .filter(v -> !v.contains("${"))
-            .orElse("1.0.8");
+            .orElse("1.0.9");
 
+    private static final Identifier EARLY_CONFIG_PHASE = Identifier.fromNamespaceAndPath("beatcraft", "early_config_check");
     private static final Identifier EARLY_JOIN_PHASE = Identifier.fromNamespaceAndPath("beatcraft", "early_mod_check");
     private static final Set<UUID> MODDED_PLAYERS = ConcurrentHashMap.newKeySet();
     private static final Map<UUID, Integer> PENDING_CHECKS = new ConcurrentHashMap<>();
@@ -43,6 +46,13 @@ public final class ModCheckHandler {
     private ModCheckHandler() {}
 
     public static void register() {
+        ServerConfigurationConnectionEvents.CONFIGURE.addPhaseOrdering(EARLY_CONFIG_PHASE, Event.DEFAULT_PHASE);
+        ServerConfigurationConnectionEvents.CONFIGURE.register(EARLY_CONFIG_PHASE, (handler, server) -> {
+            ServerConfig cfg = ServerConfig.get();
+            if (cfg.kickIfMissingMod && !ServerConfigurationNetworking.canSend(handler, BeatCraftPayloads.ConfigCheckPayload.TYPE)) {
+                handler.disconnect(buildMissingModDisconnectMessage(cfg));
+            }
+        });
         ServerPlayNetworking.registerGlobalReceiver(BeatCraftPayloads.ClientHelloPayload.TYPE, (payload, context) ->
                 context.server().execute(() -> {
                     ServerPlayer player = context.player();

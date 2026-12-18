@@ -11,6 +11,7 @@ import net.fabricmc.loader.api.FabricLoader;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
+import net.fabricmc.fabric.api.client.networking.v1.ClientConfigurationNetworking;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
 import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
@@ -40,7 +41,7 @@ public class BeatCraftClient implements ClientModInitializer {
                 String ver = FabricLoader.getInstance().getModContainer("beatcraft")
                         .map(c -> c.getMetadata().getVersion().getFriendlyString())
                         .filter(v -> !v.contains("${"))
-                        .orElse("1.0.8");
+                        .orElse("1.0.9");
                 ClientPlayNetworking.send(new ClientHelloPayload(ver));
             }
         });
@@ -52,6 +53,8 @@ public class BeatCraftClient implements ClientModInitializer {
         ClientLifecycleEvents.CLIENT_STOPPING.register(client ->
                 YouTubeAudioEngine.shutdown()
         );
+
+        ClientConfigurationNetworking.registerGlobalReceiver(ConfigCheckPayload.TYPE, (payload, context) -> {});
 
         ClientPlayNetworking.registerGlobalReceiver(SyncStatePayload.TYPE, (payload, context) ->
                 context.client().execute(() -> YouTubeAudioEngine.applySync(payload))

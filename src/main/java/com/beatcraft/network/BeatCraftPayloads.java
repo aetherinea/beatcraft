@@ -370,6 +370,13 @@ public final class BeatCraftPayloads {
         @Override public Type<? extends CustomPacketPayload> type() { return TYPE; }
     }
 
+    public record ConfigCheckPayload() implements CustomPacketPayload {
+        public static final ConfigCheckPayload INSTANCE = new ConfigCheckPayload();
+        public static final Type<ConfigCheckPayload> TYPE = new Type<>(Identifier.fromNamespaceAndPath("beatcraft", "config_check"));
+        public static final StreamCodec<io.netty.buffer.ByteBuf, ConfigCheckPayload> CODEC = StreamCodec.unit(INSTANCE);
+        @Override public Type<? extends CustomPacketPayload> type() { return TYPE; }
+    }
+
     public static void registerAll() {
         PayloadTypeRegistry.serverboundPlay().register(ClientHelloPayload.TYPE, ClientHelloPayload.CODEC);
         PayloadTypeRegistry.serverboundPlay().register(SearchRequestPayload.TYPE, SearchRequestPayload.CODEC);
@@ -378,6 +385,7 @@ public final class BeatCraftPayloads {
         PayloadTypeRegistry.serverboundPlay().register(PlaylistActionPayload.TYPE, PlaylistActionPayload.CODEC);
         PayloadTypeRegistry.serverboundPlay().register(ClientErrorReportPayload.TYPE, ClientErrorReportPayload.CODEC);
 
+        PayloadTypeRegistry.clientboundConfiguration().register(ConfigCheckPayload.TYPE, ConfigCheckPayload.CODEC);
         PayloadTypeRegistry.clientboundPlay().register(SyncStatePayload.TYPE, SyncStatePayload.CODEC);
         PayloadTypeRegistry.clientboundPlay().register(JamStatePayload.TYPE, JamStatePayload.CODEC);
         PayloadTypeRegistry.clientboundPlay().register(SearchResultsPayload.TYPE, SearchResultsPayload.CODEC);
