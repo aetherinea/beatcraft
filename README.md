@@ -14,6 +14,6 @@ Lightweight, animated YouTube music player mod for Fabric **26.3** (server + cli
 3. Download the compiled `BeatCraft-26.3-Fabric` `.jar` artifact from the finished workflow run.
 
 ## Server Setup
-1. Put `beatcraft-1.0.0.jar` and **Fabric API (`0.160.5+26.3`)** in your server's `mods/` folder.
+1. Put `beatcraft-1.x.x.jar` and **Fabric API (`0.160.5+26.3`)** in your server's `mods/` folder.
 2. Start the server once to generate `config/beatcraft-server.json`.
 3. Share the same `.jar` with your players—they press **`M`** or run **`/music`** in-game to open the player.
