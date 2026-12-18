@@ -36,7 +36,7 @@ public final class ModCheckHandler {
             .getModContainer("beatcraft")
             .map(c -> c.getMetadata().getVersion().getFriendlyString())
             .filter(v -> !v.contains("${"))
-            .orElse("1.0.10");
+            .orElse("1.0.11");
 
     private static final Identifier EARLY_CONFIG_PHASE = Identifier.fromNamespaceAndPath("beatcraft", "early_config_check");
     private static final Identifier EARLY_JOIN_PHASE = Identifier.fromNamespaceAndPath("beatcraft", "early_mod_check");

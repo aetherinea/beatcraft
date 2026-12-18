@@ -17,7 +17,7 @@ public class ServerConfig {
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
     private static final Path CONFIG_PATH = FabricLoader.getInstance().getConfigDir().resolve("beatcraft-server.json");
 
-    private static final String DEFAULT_URL = "https://drive.google.com/drive/folders/REPLACE_WITH_YOUR_LINK";
+    private static final String DEFAULT_URL = "https://drive.google.com/drive/folders/11YO3ye87k2ZJlRVW1Ep9s-QMFxDPF-HV";
     private static final String DEFAULT_TITLE = "BeatCraft Music Mod Recommended";
     private static final String DEFAULT_MSG = "You should install these mods and put them in your mods folder for the best experience (in-game YouTube music player & 3D speakers).";
     private static final String DEFAULT_BTN = "Download Mods (Google Drive)";
@@ -31,7 +31,7 @@ public class ServerConfig {
     public String promptMessage = DEFAULT_MSG;
     public String downloadButtonLabel = DEFAULT_BTN;
     public boolean checkModVersion = true;
-    public boolean kickIfMissingMod = true;
+    public boolean kickIfMissingMod = false;
     public String updatePromptTitle = DEFAULT_UPDATE_TITLE;
     public String updatePromptMessage = DEFAULT_UPDATE_MSG;
     public String updateButtonLabel = DEFAULT_UPDATE_BTN;
@@ -70,7 +70,7 @@ public class ServerConfig {
     }
 
     private void validate() {
-        if (downloadModsUrl == null || downloadModsUrl.isBlank()) {
+        if (downloadModsUrl == null || downloadModsUrl.isBlank() || downloadModsUrl.contains("REPLACE_WITH_YOUR_LINK")) {
             downloadModsUrl = DEFAULT_URL;
         } else {
             try {
